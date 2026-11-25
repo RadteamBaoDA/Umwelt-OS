@@ -112,3 +112,10 @@ def test_tool_call_argument_numbers_are_known() -> None:
     assert ok.unverified == ()
     bad = g.check_grounding("Magnitudes up to 5.7.", [], known, has_citation=False)
     assert bad.unverified == ("5.7",)
+
+
+def test_document_count_feeds_complement_counts() -> None:
+    """document_count (exact documents-aggregation total) is a known count like aggregate_total_count."""
+    out: set[int] = set()
+    g._collect_counts({"document_count": 24, "documents": [{"t": 1}] * 25}, out)
+    assert {24, 25} <= out

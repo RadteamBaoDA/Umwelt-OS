@@ -182,12 +182,16 @@ async def available_series(
     workspace_id: UUID,
     allowed_source_ids: list[UUID],
     source_scopes: dict[UUID, str | None] | None,
+    providers: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Up to 50 DISTINCT (provider, metric, symbol, region) among the allowed current observations.
 
     Discovery aid for an empty observation result: same workspace/source/scope fences as the data query but
-    none of the caller's filters, so the model can pick a series that exists. Read-only, one grouped SELECT.
+    none of the caller's other filters, so the model can pick a series that exists. ``providers`` (optional,
+    case-insensitive) restricts the list to the requested providers so the 50-row cut cannot hide them.
+    Read-only, one grouped SELECT.
     """
+    wanted = [p.strip().lower() for p in providers or [] if p.strip()]
     rows = (
         await session.execute(
             select(Observation.provider, Observation.metric, Observation.symbol, Observation.region)
@@ -199,6 +203,7 @@ async def available_series(
                     source_scopes=source_scopes,
                 ),
                 Observation.is_current.is_(True),
+                *([Observation.provider.in_(wanted)] if wanted else []),
             )
             .group_by(
                 Observation.provider, Observation.metric, Observation.symbol, Observation.region
@@ -211,6 +216,20 @@ async def available_series(
         {"provider": r.provider, "metric": r.metric, "symbol": r.symbol, "region": r.region}
         for r in rows
     ]
+
+
+def region_predicate(observation: Any, region: str) -> Any:
+    """Case-insensitive region filter for the observation model ``observation``.
+
+    A region of 3 characters or fewer is a code (``VN``, ``USA``) and stays an exact match, since a
+    substring "US" would also hit Russia and Australia. A longer one is a name and matches as an escaped
+    substring, so "Emirates" finds the stored "United Arab Emirates". Pure.
+    """
+    wanted = region.strip().upper()
+    column = func.upper(observation.region)
+    if len(wanted) <= 3:
+        return column == wanted
+    return column.contains(wanted, autoescape=True)
 
 
 def _unaccent(expr: Any) -> Any:

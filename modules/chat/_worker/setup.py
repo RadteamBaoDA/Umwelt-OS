@@ -721,7 +721,9 @@ def _compose_system_text(
 
 _FOLLOWUP_DATA_NOTE = (
     " For follow-up questions about collected data, query again: numbers in earlier answers may be outdated "
-    "or incomplete."
+    "or incomplete. If a question filters on or asks for a numeric value (score, magnitude, views, price, "
+    "count) that the retrieved passages do not state, call the query tool before answering; never answer "
+    "not-found from passages alone."
 )
 
 

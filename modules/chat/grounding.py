@@ -453,7 +453,7 @@ _MAX_COMPLEMENT = 3  # "the other N" is accepted for N = K - 1 .. K - 3 only
 
 
 def _collect_counts(node: Any, out: set[int], depth: int = 0) -> None:
-    """Add to ``out`` the row-list lengths (``_COUNTED_LISTS``) and ``aggregate_total_count`` of a decoded result.
+    """Add to ``out`` the row-list lengths (``_COUNTED_LISTS``) and ``aggregate_total_count`` / ``document_count`` of a decoded result.
 
     Pure apart from mutating ``out``; depth-bounded like ``KnownNumbers.add_json``. Arbitrary numeric
     fields are never counts, so a value like 15.0 in a ``magnitude`` column does not qualify.
@@ -464,9 +464,10 @@ def _collect_counts(node: Any, out: set[int], depth: int = 0) -> None:
         for key in _COUNTED_LISTS:
             if isinstance(node.get(key), list):
                 out.add(len(node[key]))
-        total = node.get("aggregate_total_count")
-        if isinstance(total, int) and not isinstance(total, bool):
-            out.add(total)
+        for count_key in ("aggregate_total_count", "document_count"):
+            total = node.get(count_key)
+            if isinstance(total, int) and not isinstance(total, bool):
+                out.add(total)
         for child in node.values():
             _collect_counts(child, out, depth + 1)
     elif isinstance(node, list):

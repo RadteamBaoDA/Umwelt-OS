@@ -117,7 +117,7 @@ def test_db_query_tool_spec_is_pinned() -> None:
     import json
 
     digest = hashlib.sha256(json.dumps(build_db_query_tool_spec()).encode()).hexdigest()
-    assert digest == "b0d729fa26797dfe028bf42953068a24f786463d32d973865751f18c0c5beb5f"
+    assert digest == "4691f2ef62f9b511730db98f80fd394d0ae24dc7bd29f2e887ea3c74665e9b90"
 
 
 def test_provider_specs_realtime_tier_skip_embedding_and_retention() -> None:

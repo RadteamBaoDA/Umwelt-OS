@@ -33,13 +33,19 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 from core.config import Settings
 from core.workspaces import public as workspaces
 from core.workspaces.schemas import AccessFence, Scope
-from modules.chat._db_aggregates import _observation_aggregates, _observation_total_count
+from modules.chat._db_aggregates import (
+    _document_total_count,
+    _observation_aggregates,
+    _observation_total_count,
+    _select_structured_documents,
+)
 from modules.chat._db_attributes import (
     available_series,
     bound_attributes,
     evidence_pairs,
     fetch_attributes,
     phrase_title_match,
+    region_predicate,
     serialize_documents,
     serialize_observations,
     text_match_filter,
@@ -185,7 +191,7 @@ def _db_query_base_properties() -> dict[str, Any]:
         },
         "region": {
             "type": "string",
-            "description": "Optional region or country code filter (e.g. 'VN', 'US', 'GLOBAL').",
+            "description": "Optional region filter as stored: a full country or place name (e.g. 'United Arab Emirates', 'Viet Nam'); short codes only where the provider stores codes (oecd_cli 'USA'). Names longer than 3 characters match as a case-insensitive substring.",
         },
         "text_query": {
             "type": "string",
@@ -206,13 +212,13 @@ def _db_query_base_properties() -> dict[str, Any]:
         "aggregation": {
             "type": "string",
             "enum": ["none", "avg", "min", "max", "sum", "count"],
-            "description": "Optional SQL aggregation over observation values grouped by provider, metric, symbol, unit. Without date_from/date_to it covers the last 90 days (the result says so).",
+            "description": "Optional SQL aggregation over observation values grouped by provider, metric, symbol, unit. Without date_from/date_to it covers the last 90 days (the result says so). With target documents, count returns document_count (exact, same filters).",
         },
         "sql_query": {
             "type": "string",
             "description": (
                 "Read-only SELECT query when mode='sql'. Must query ONLY `scoped_observations` "
-                "and/or `scoped_documents` (no semicolons, comments, or DDL/DML)."
+                "and/or `scoped_documents` (no semicolons, comments, or DDL/DML). The SQL session TimeZone is the owner's timezone, so date_trunc and date literals use local days."
             ),
         },
         "limit": {
@@ -275,7 +281,11 @@ def build_db_query_tool_spec(*, sql_enabled: bool = True) -> dict[str, Any]:
                 "observations. News and event feeds (earthquake, alert and news providers) store "
                 "documents only, so use target='documents' or 'both' for them; observations are empty "
                 "for those providers (e.g. emsc_quakes is documents-only; usgs is a measurement provider). "
-                + _DATA_SEMANTICS_NOTE
+                "To rank, find the max/min or take the top N over such a document feed (Views, Rank or "
+                "Magnitude in wikipedia_mostread, wikipedia_top_views, emsc_quakes), the number is only text "
+                "in content_excerpt: use mode='sql' and sort by the parsed number, e.g. "
+                "substring(content_excerpt, 'Views: (\\d+)')::bigint (::numeric for Magnitude); do not take the "
+                "maximum of a 20-row sample. " + _DATA_SEMANTICS_NOTE
             ),
             "parameters": {
                 "type": "object",
@@ -781,6 +791,7 @@ async def _run_query(
                 limit=args.limit,
                 evidence_list=evidence_list,
                 web_numbering=web_numbering,
+                timezone=str(extras["timezone"]),
             )
         else:
             raw = await _execute_structured_mode(
@@ -903,6 +914,7 @@ async def _run_sql_as_reader(
     allowed_source_ids: list[UUID],
     max_rows: int,
     source_scopes: SourceScopes | None = None,
+    timezone: str = "UTC",
 ) -> list[Any]:
     """Execute validated model SQL on the dedicated read-only login connection; return fetched row mappings.
 
@@ -924,6 +936,10 @@ async def _run_sql_as_reader(
     The fence-row delete deliberately stays on its own ``app_engine`` transaction rather than the caller's
     session: that session is inside a read-only-intent savepoint with a 2 s statement timeout and may already be
     aborted by the timeout it just raised, which would leave the fence row behind.
+
+    ``timezone`` (an IANA key, default UTC) is applied with a bound ``set_config('TimeZone', :tz, true)``
+    inside the reader transaction, so ``date_trunc`` / ``::date`` / naive literals use the owner's local
+    day like structured mode; it is never interpolated into SQL.
 
     Raises:
         ChatSqlReaderUnavailableError: the reader DSN is not configured (checked before any I/O).
@@ -966,6 +982,7 @@ async def _run_sql_as_reader(
                         _INSERT_FENCE_SCOPE, [{**r, "pid": pid} for r in scope_rows]
                     )
             await conn.execute(text("SET TRANSACTION READ ONLY"))
+            await conn.execute(text("SELECT set_config('TimeZone', :tz, true)"), {"tz": timezone})
             await conn.execute(
                 text(f"SET LOCAL statement_timeout = {_READER_STATEMENT_TIMEOUT_MS}")
             )
@@ -1002,8 +1019,11 @@ async def _execute_sql_mode(
     evidence_list: list[EvidenceItem],
     web_numbering: tuple[int, int] | None = None,
     source_scopes: SourceScopes | None = None,
+    timezone: str = "UTC",
 ) -> str:
     """Validate, run (least-privilege, read-only) and serialise a model-written SELECT.
+
+    ``timezone`` is the owner's IANA zone, passed to the reader session (see ``_run_sql_as_reader``).
 
     Raises:
         ValueError: when the SQL fails the parser allowlist (reported to the model, nothing executed).
@@ -1018,6 +1038,7 @@ async def _execute_sql_mode(
         allowed_source_ids=allowed_source_ids,
         max_rows=min(limit, MAX_DB_QUERY_ROWS) + 1,  # one extra row detects truncation
         source_scopes=source_scopes,
+        timezone=timezone,
     )
     truncated = len(mappings) > limit
     mappings = mappings[:limit]
@@ -1132,7 +1153,7 @@ def _observation_filters(
             )
         )
     if args.region:
-        obs_filters.append(func.upper(Observation.region) == args.region.strip().upper())
+        obs_filters.append(region_predicate(Observation, args.region))
     if date_from is not None:
         obs_filters.append(Observation.observed_at >= date_from)
     if date_to is not None:
@@ -1228,63 +1249,6 @@ def _document_filters(
     return doc_filters
 
 
-async def _select_structured_documents(
-    session: AsyncSession, doc_filters: list[Any], limit: int, *, phrase_rank: Any = None
-) -> list[Any]:
-    """Select matching documents joined to source and current version (one SELECT), newest first per source.
-
-    Rows are ranked newest-first inside each source (``row_number() OVER (PARTITION BY source_id)``) and
-    the outer query orders by that rank before recency, so a call spanning several feeds is interleaved
-    round-robin: a fast feed (news) cannot push a slow one (quakes) out of the ``limit`` window. With a
-    single source the order is plain newest-first. Fetches ``limit + 1`` rows; the caller trims and flags truncation.
-
-    ``phrase_rank`` (optional boolean expression from :func:`phrase_title_match`) ranks phrase-matching
-    rows first inside each source, so an abbreviation-tolerant phrase hit beats a loose word-only hit.
-    """
-    recency = func.coalesce(Document.observed_at, Document.created_at)
-    in_source_order = [desc(phrase_rank)] if phrase_rank is not None else []
-    ranked = (
-        select(
-            Document.id.label("document_id"),
-            Document.source_id.label("source_id"),
-            Source.provider.label("provider"),
-            Source.name.label("source_name"),
-            Document.title.label("title"),
-            Document.canonical_url.label("url"),
-            Document.published_at.label("published_at"),
-            Document.observed_at.label("observed_at"),
-            DocumentVersion.id.label("document_version_id"),
-            func.left(DocumentVersion.content, 500).label("excerpt"),
-            recency.label("recency"),
-            func.row_number()
-            .over(partition_by=Document.source_id, order_by=[*in_source_order, desc(recency)])
-            .label("source_rank"),
-        )
-        .join(
-            Source,
-            and_(
-                Source.id == Document.source_id,
-                Source.workspace_id == Document.workspace_id,
-            ),
-        )
-        .join(
-            DocumentVersion,
-            and_(
-                DocumentVersion.document_id == Document.id,
-                DocumentVersion.version_number == Document.current_version,
-            ),
-        )
-        .where(*doc_filters)
-        .subquery()
-    )
-    stmt = (
-        select(*(c for c in ranked.c if c.name not in ("recency", "source_rank")))
-        .order_by(ranked.c.source_rank, desc(ranked.c.recency), desc(ranked.c.document_id))
-        .limit(limit + 1)
-    )
-    return list((await session.execute(stmt)).all())
-
-
 async def _collect_observations(
     session: AsyncSession,
     args: QueryCollectedDataArgs,
@@ -1360,8 +1324,14 @@ async def _collect_documents(
     date_from: datetime | None,
     date_to: datetime | None,
     source_scopes: SourceScopes | None,
+    out: dict[str, Any],
 ) -> tuple[list[Any], bool]:
-    """Fetch the scoped structured document rows trimmed to ``args.limit``; returns ``(rows, truncated)``."""
+    """Fetch the scoped structured document rows trimmed to ``args.limit``; returns ``(rows, truncated)``.
+
+    With ``aggregation="count"`` also sets ``out["document_count"]`` to the exact number of documents under
+    the same filters (the page is capped by ``limit``, so counting it would under-report). Rows stay the
+    citable sample; the key is absent for every other aggregation.
+    """
     doc_filters = _document_filters(
         args,
         workspace_id=workspace_id,
@@ -1373,6 +1343,8 @@ async def _collect_documents(
     phrase = phrase_title_match(args.text_query.strip()) if args.text_query else None
     extra = {} if phrase is None else {"phrase_rank": phrase}  # keeps the 3-arg call when unused
     rows = await _select_structured_documents(session, doc_filters, args.limit, **extra)
+    if args.aggregation == "count":
+        out["document_count"] = await _document_total_count(session, doc_filters)
     return rows[: args.limit], len(rows) > args.limit
 
 
@@ -1431,33 +1403,26 @@ async def _execute_structured_mode(
         requested - set(MEASUREMENT_PROVIDER_IDS)
     )
 
+    # Same fence and window for both collectors (workspace, allowed sources, scopes, date bounds).
+    fence: dict[str, Any] = {
+        "workspace_id": workspace_id,
+        "allowed_source_ids": allowed_source_ids,
+        "date_from": date_from,
+        "date_to": date_to,
+        "source_scopes": source_scopes,
+    }
     truncated = False
     aggregates: list[dict[str, Any]] = []
     obs_rows: list[Any] = []
     if want_obs:
         aggregates, obs_rows, truncated = await _collect_observations(
-            session,
-            args,
-            workspace_id=workspace_id,
-            allowed_source_ids=allowed_source_ids,
-            date_from=date_from,
-            date_to=date_to,
-            out=out,
-            source_scopes=source_scopes,
+            session, args, out=out, **fence
         )
         version_pairs.extend(evidence_pairs(aggregates, obs_rows))
 
     doc_rows_raw: list[Any] = []
     if want_docs:
-        doc_rows_raw, docs_truncated = await _collect_documents(
-            session,
-            args,
-            workspace_id=workspace_id,
-            allowed_source_ids=allowed_source_ids,
-            date_from=date_from,
-            date_to=date_to,
-            source_scopes=source_scopes,
-        )
+        doc_rows_raw, docs_truncated = await _collect_documents(session, args, out=out, **fence)
         truncated = truncated or docs_truncated
         version_pairs.extend((d.document_id, d.document_version_id) for d in doc_rows_raw)
     citation_map = await _register_evidence_for_versions(
@@ -1486,6 +1451,7 @@ async def _execute_structured_mode(
                 workspace_id=workspace_id,
                 allowed_source_ids=allowed_source_ids,
                 source_scopes=source_scopes,
+                providers=args.providers,
             )
     if want_docs:
         out["documents"] = serialize_documents(doc_rows_raw, citation_map, attributes)

@@ -4,12 +4,23 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import desc, func, select, true
+from sqlalchemy import and_, desc, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from modules.knowledge.documents.public import DocumentReadProjection as Document
+from modules.knowledge.documents.public import DocumentVersionReadProjection as DocumentVersion
 from modules.knowledge.observations.public import ObservationReadProjection as Observation
+from modules.sources.public import SourceReadProjection as Source
 
 _GROUP_KEYS = ("provider", "metric", "symbol", "region", "unit", "currency")
+
+
+def _round6(value: Any) -> float | None:
+    """Float of an aggregate value rounded to 6 decimals (``None`` stays ``None``).
+
+    Drops float tails such as ``414.52715777471`` that the model misreads as garbled digits. Pure.
+    """
+    return None if value is None else round(float(value), 6)
 
 
 async def _observation_total_count(session: AsyncSession, obs_filters: list[Any]) -> int:
@@ -21,6 +32,88 @@ async def _observation_total_count(session: AsyncSession, obs_filters: list[Any]
     """
     stmt = select(func.count(Observation.id)).where(*obs_filters)
     return int((await session.execute(stmt)).scalar_one() or 0)
+
+
+async def _document_total_count(session: AsyncSession, doc_filters: list[Any]) -> int:
+    """Exact number of documents matching ``doc_filters`` (one read-only ``COUNT``).
+
+    Counts over the same Document / Source / current-DocumentVersion join as the row select, because the
+    filters (the date-window EXISTS in particular) reference ``DocumentVersion``. Takes the caller's
+    workspace, source-scope and window filters unchanged, so it never counts a row the page could not show.
+    """
+    stmt = (
+        select(func.count(Document.id))
+        .join(
+            Source,
+            and_(Source.id == Document.source_id, Source.workspace_id == Document.workspace_id),
+        )
+        .join(
+            DocumentVersion,
+            and_(
+                DocumentVersion.document_id == Document.id,
+                DocumentVersion.version_number == Document.current_version,
+            ),
+        )
+        .where(*doc_filters)
+    )
+    return int((await session.execute(stmt)).scalar_one() or 0)
+
+
+async def _select_structured_documents(
+    session: AsyncSession, doc_filters: list[Any], limit: int, *, phrase_rank: Any = None
+) -> list[Any]:
+    """Select matching documents joined to source and current version (one SELECT), newest first per source.
+
+    Rows are ranked newest-first inside each source (``row_number() OVER (PARTITION BY source_id)``) and
+    the outer query orders by that rank before recency, so a call spanning several feeds is interleaved
+    round-robin: a fast feed (news) cannot push a slow one (quakes) out of the ``limit`` window. With a
+    single source the order is plain newest-first. Fetches ``limit + 1`` rows; the caller trims and flags truncation.
+
+    ``phrase_rank`` (optional boolean expression from :func:`phrase_title_match`) ranks phrase-matching
+    rows first inside each source, so an abbreviation-tolerant phrase hit beats a loose word-only hit.
+    """
+    recency = func.coalesce(Document.observed_at, Document.created_at)
+    in_source_order = [desc(phrase_rank)] if phrase_rank is not None else []
+    ranked = (
+        select(
+            Document.id.label("document_id"),
+            Document.source_id.label("source_id"),
+            Source.provider.label("provider"),
+            Source.name.label("source_name"),
+            Document.title.label("title"),
+            Document.canonical_url.label("url"),
+            Document.published_at.label("published_at"),
+            Document.observed_at.label("observed_at"),
+            DocumentVersion.id.label("document_version_id"),
+            func.left(DocumentVersion.content, 500).label("excerpt"),
+            recency.label("recency"),
+            func.row_number()
+            .over(partition_by=Document.source_id, order_by=[*in_source_order, desc(recency)])
+            .label("source_rank"),
+        )
+        .join(
+            Source,
+            and_(
+                Source.id == Document.source_id,
+                Source.workspace_id == Document.workspace_id,
+            ),
+        )
+        .join(
+            DocumentVersion,
+            and_(
+                DocumentVersion.document_id == Document.id,
+                DocumentVersion.version_number == Document.current_version,
+            ),
+        )
+        .where(*doc_filters)
+        .subquery()
+    )
+    stmt = (
+        select(*(c for c in ranked.c if c.name not in ("recency", "source_rank")))
+        .order_by(ranked.c.source_rank, desc(ranked.c.recency), desc(ranked.c.document_id))
+        .limit(limit + 1)
+    )
+    return list((await session.execute(stmt)).all())
 
 
 async def _observation_aggregates(
@@ -85,10 +178,10 @@ async def _observation_aggregates(
             "currency": r.currency,
             "count": int(r.row_count or 0),
             "null_values": int(r.null_count or 0),
-            "avg": float(r.avg_value) if r.avg_value is not None else None,
-            "min": float(r.min_value) if r.min_value is not None else None,
-            "max": float(r.max_value) if r.max_value is not None else None,
-            "sum": float(r.sum_value) if r.sum_value is not None else None,
+            "avg": _round6(r.avg_value),
+            "min": _round6(r.min_value),
+            "max": _round6(r.max_value),
+            "sum": _round6(r.sum_value),
             "first_observed_at": r.first_observed_at.isoformat() if r.first_observed_at else None,
             "latest_observed_at": r.latest_observed_at.isoformat()
             if r.latest_observed_at
