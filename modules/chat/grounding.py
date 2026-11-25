@@ -84,7 +84,9 @@ _COMMON_SKIPS = [
     for p in (
         r"(?:https?://|www\.)[^\s<>)\]]+",  # URLs: ids, dates and ports in a link are not claims
         # Bare domains with a digit label ("163.com"): the digits name a site, not a data value.
-        r"\b[\w-]*\d[\w-]*(?:\.[\w-]+)*\.(?:com|net|org|cn|vn|io|gov|edu|info|co|uk|jp|de|ru)\b",
+        # The digit check is a bounded lookahead, not "[\w-]*\d[\w-]*": that form backtracks
+        # quadratically on long word runs (ReDoS). Labels are capped at the DNS limit of 63.
+        r"\b(?=[\w-]{0,62}\d)[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.(?:com|net|org|cn|vn|io|gov|edu|info|co|uk|jp|de|ru)\b",
         r"\[\d+(?:\s*[,\-–]\s*\d+)*\]",  # citation markers
         r"\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
         # An optional leading day range ("17–24/11", "17–24/11/2026") is part of the date, not a stray number.

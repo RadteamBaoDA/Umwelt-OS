@@ -323,3 +323,12 @@ def test_bare_domain_digits_are_not_claims() -> None:
     assert g.extract_numbers("trên 163.com với") == []
     assert g.extract_numbers("giá 163.5 đô")
     assert g.extract_numbers("4.7 [1]")
+
+
+def test_bare_domain_skip_is_linear_on_long_word_runs() -> None:
+    """A long word run with digits and no domain finishes fast (no catastrophic backtracking)."""
+    import time
+
+    start = time.perf_counter()
+    g.extract_numbers("a1" * 20000 + "!")
+    assert time.perf_counter() - start < 1.0
