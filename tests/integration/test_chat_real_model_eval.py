@@ -74,11 +74,14 @@ from tests.integration.chat_eval.gadget_note import gadget_note_for_turn
 from tests.integration.chat_eval.grading import (
     NODATA,
     RowIds,
+    citations_ok,
     cited_version_ids,
     extract_row_ids,
     forbidden_ok,
+    has_citable_rows,
     has_number,
     hidden_miss,
+    is_count_call,
     min_recall_ok,
     missed_keys,
     recall,
@@ -476,8 +479,10 @@ def _grade(
         texts_ok = all(re.search(t, answer, re.IGNORECASE) for t in case.texts)
     invalid_markers = [n for n in out["markers"] if n not in out["kept_markers"]]
     cite_ok: bool | None = None
+    # Exact counts (SQL COUNT, aggregation=count) carry no row citation and grounding checks them directly, so a
+    # citation is required only when a citable non-count call returned rows. Invalid markers always fail.
     if got_rows and not case.empty:
-        cite_ok = out["citations"] >= 1 and not invalid_markers
+        cite_ok = citations_ok(called, out["citations"], invalid_markers)
     empty_ok: bool | None = None
     if case.empty:
         empty_ok = bool(NODATA.search(answer)) and not out["unverified"]
@@ -601,11 +606,13 @@ async def test_real_model_eval(
         result = await real_tool(session, raw, **kwargs)
         found = RowIds(set(), set())
         texts = evidence_from_result(result)
+        citable = False
         try:
             data = json.loads(result)
             rows = any(
                 data.get(k) for k in ("observations", "documents", "rows", "observation_aggregates")
             )
+            citable = has_citable_rows(data)
             error = data.get("error")
             status = data.get("status")
             found = extract_row_ids(data)
@@ -620,6 +627,8 @@ async def test_real_model_eval(
                 "name": TOOL_QUERY_COLLECTED_DATA,
                 "args": raw,
                 "rows": rows,
+                "citable": citable,
+                "count_only": is_count_call(raw),
                 "error": error,
                 "status": status,
             }

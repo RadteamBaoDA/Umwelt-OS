@@ -7,11 +7,14 @@ import pytest
 from tests.integration.chat_eval.cases import Case
 from tests.integration.chat_eval.grading import (
     NODATA,
+    citations_ok,
     cited_version_ids,
     extract_row_ids,
     forbidden_ok,
+    has_citable_rows,
     has_number,
     hidden_miss,
+    is_count_call,
     min_recall_ok,
     missed_keys,
     recall,
@@ -392,3 +395,49 @@ def test_spelled_out_numbers_count(answer: str, value: float) -> None:
 
 def test_spelled_out_word_inside_a_longer_word_is_not_a_number() -> None:
     assert not has_number("someone phone", 1.0)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Không ghi nhận tài liệu nào được thu thập vào ngày 2026-11-24 (giờ Asia/Ho_Chi_Minh).",
+        "Truy vấn trả về 0 kết quả cho khoảng thời gian này.",
+        "Không có bản ghi nào khớp với yêu cầu.",
+    ],
+)
+def test_nodata_matches_vietnamese_absence(answer: str) -> None:
+    assert NODATA.search(answer)
+
+
+@pytest.mark.parametrize("answer", ["Có 3 tài liệu được thu thập vào hôm qua.", "Có 24 bản ghi."])
+def test_nodata_ignores_vietnamese_counts(answer: str) -> None:
+    assert NODATA.search(answer) is None
+
+
+def test_has_citable_rows_requires_string_citation() -> None:
+    assert has_citable_rows({"documents": [{"citation": "[2]", "title": "x"}]})
+    assert not has_citable_rows({"rows": [{"document_count": 3}]})
+    assert not has_citable_rows({"observation_aggregates": [{"count": 3, "citation": None}]})
+
+
+def test_is_count_call_detects_count_aggregation_and_sql() -> None:
+    assert is_count_call({"target": "documents", "aggregation": "count"})
+    assert is_count_call({"sql_query": "SELECT COUNT(*) AS n FROM documents"})
+    assert not is_count_call({"target": "documents", "aggregation": "none"})
+    assert not is_count_call({"sql_query": "SELECT title FROM documents LIMIT 5"})
+
+
+def test_count_answer_without_citation_passes() -> None:
+    count_call = {"citable": False, "count_only": True}
+    assert citations_ok([count_call], citations=0, invalid_markers=[])
+
+
+def test_row_answer_without_citation_fails() -> None:
+    row_call = {"citable": True, "count_only": False}
+    assert not citations_ok([row_call], citations=0, invalid_markers=[])
+    assert citations_ok([row_call], citations=1, invalid_markers=[])
+
+
+def test_count_call_with_invalid_marker_fails() -> None:
+    count_call = {"citable": False, "count_only": True}
+    assert not citations_ok([count_call], citations=0, invalid_markers=[9])

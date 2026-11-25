@@ -24,7 +24,9 @@ NODATA = re.compile(
     r"don't have|do not have|no .{0,30} (?:data|information)|"
     r"^\W*no\s*[.,]|found no\b|returned no (?:rows|results|matches)|is not (?:in|listed)|"
     r"has no .{0,30}(?:series|data|rows|records)|\bno .{0,30} (?:was|were) (?:found|collected)|"
-    r"không (?:có|tìm thấy|thấy|truy cập|thể|đủ|chứa)|chưa (?:có|được|công bố)|không có dữ liệu|trống|rỗng",
+    r"không (?:có|tìm thấy|thấy|truy cập|thể|đủ|chứa|ghi nhận|có bản ghi)|không\b.{0,40}\bnào\b|"
+    r"chưa (?:có|được|công bố)|không có dữ liệu|trống|rỗng|"
+    r"\b0 (?:kết quả|tài liệu|bản ghi)|returned 0\b|\bzero (?:results|documents|rows)",
     re.IGNORECASE,
 )
 _ID_KEYS = ("observations", "documents", "rows")
@@ -75,6 +77,50 @@ def extract_row_ids(result: Mapping[str, Any]) -> RowIds:
             if row.get("source_id") is not None:
                 source_ids.add(str(row["source_id"]))
     return RowIds(version_ids, source_ids)
+
+
+_ROW_KEYS = ("observations", "documents", "rows", "observation_aggregates")
+# Exact SQL COUNT(...) in a model-written query; a ``count(`` inside another identifier is not matched.
+_COUNT_SQL = re.compile(r"\bcount\s*\(", re.IGNORECASE)
+
+
+def has_citable_rows(result: Mapping[str, Any]) -> bool:
+    """True when a query-tool payload carries at least one row with a string ``citation`` marker (pure).
+
+    Only rows from observations, documents, rows or observation_aggregates are read. Exact count payloads
+    (SQL COUNT, ``aggregation=count``) carry no citation, so they are not citable; never raises on odd shapes.
+    """
+    return any(
+        isinstance(row.get("citation"), str)
+        for key in _ROW_KEYS
+        for row in _dict_rows(result.get(key))
+    )
+
+
+def is_count_call(args: Mapping[str, Any]) -> bool:
+    """True when the tool arguments ask for an exact count: ``aggregation=count`` or a SQL ``COUNT(`` (pure).
+
+    Such a call's figure is verified by grounding without a row citation, so the citation rule skips it.
+    """
+    if args.get("aggregation") == "count":
+        return True
+    sql = args.get("sql_query")
+    return isinstance(sql, str) and bool(_COUNT_SQL.search(sql))
+
+
+def citations_ok(
+    calls: Iterable[Mapping[str, Any]], citations: int, invalid_markers: list[int]
+) -> bool:
+    """True when a turn with rows meets the citation rule (pure).
+
+    A citation is required only when some call returned citable rows and is not an exact count; exact counts
+    are verified by grounding without row citations. Any invalid [n] marker always fails. calls are
+    the recorded tool calls, each with citable and count_only flags.
+    """
+    if invalid_markers:
+        return False
+    need_cite = any(c.get("citable") and not c.get("count_only") for c in calls)
+    return citations >= 1 or not need_cite
 
 
 def recall(gold: set[str], got: set[str]) -> float | None:
