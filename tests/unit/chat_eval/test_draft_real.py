@@ -354,3 +354,11 @@ def test_accept_strips_unknown_scope_of_empty_draft() -> None:
     draft = _draft(empty=True, gold_obs=(), gold_facts=(), nums=(), source_scope=("cnn", "binance"))
     kept = _accept([draft], [], [], frozenset({"binance"}))
     assert [d.source_scope for d, _ in kept] == [("binance",)]
+
+
+def test_question_naming_the_drafting_sample_is_rejected() -> None:
+    from tests.integration.chat_eval.draft_real import HIDDEN_SAMPLE
+
+    assert HIDDEN_SAMPLE.search("Which listings in the sample are dated in July 2026?")
+    assert HIDDEN_SAMPLE.search("Which BMKG earthquake in these rows was the strongest?")
+    assert not HIDDEN_SAMPLE.search("Which CISA KEV listings are dated in July 2026?")

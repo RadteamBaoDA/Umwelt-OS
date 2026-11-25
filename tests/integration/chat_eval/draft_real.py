@@ -257,6 +257,15 @@ def find_duplicates(questions: Sequence[str]) -> set[int]:
     return dupes
 
 
+# The drafter shows the model a row sample; a question naming that sample ("in the sample", "these rows")
+# is unanswerable for a chat user, who only has the whole collected data.
+HIDDEN_SAMPLE = re.compile(
+    r"\b(?:the|this|these) (?:sample|rows|records shown)\b|\bin the rows\b|"
+    r"dữ liệu mẫu|các dòng này|mẫu dữ liệu",
+    re.IGNORECASE,
+)
+
+
 def reject_reasons(
     draft: Draft,
     keys: frozenset[str],
@@ -277,6 +286,8 @@ def reject_reasons(
         ]
     if not draft.q.strip():
         reasons.append("empty question")
+    elif HIDDEN_SAMPLE.search(draft.q):
+        reasons.append("question refers to the drafting sample, which the chat user cannot see")
     if draft.lang not in ("en", "vi"):
         reasons.append(f"lang {draft.lang!r} is not en or vi")
     for key in draft.gold_keys + draft.gold_obs:

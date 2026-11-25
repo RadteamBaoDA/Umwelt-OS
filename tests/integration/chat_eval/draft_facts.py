@@ -205,13 +205,15 @@ def coverage_report(
     }
 
 
+# Every observation row counts, not only ``is_current``: the chat counts the whole series history
+# (e.g. 17 BTCUSDT ticks in a day), and current-only counts gave wrong golds (2 instead of 17).
 _SERIES_SQL = """
 SELECT s.provider, s.name, o.metric, coalesce(o.symbol, o.region, '') AS sub,
        max(o.unit) AS unit, count(*) AS n, min(o.value) AS mn, max(o.value) AS mx,
        avg(o.value) AS av, (array_agg(o.value ORDER BY o.observed_at DESC))[1] AS latest,
        min(o.observed_at) AS first_at, max(o.observed_at) AS latest_at
 FROM observations o JOIN sources s ON s.id = o.source_id
-WHERE s.local_only IS FALSE AND o.is_current AND o.value IS NOT NULL
+WHERE s.local_only IS FALSE AND o.value IS NOT NULL
 GROUP BY s.provider, s.name, o.metric, coalesce(o.symbol, o.region, '')
 """
 
@@ -220,7 +222,7 @@ SELECT provider, name, day, sum(n) AS n FROM (
   SELECT s.provider, s.name, count(*) AS n,
          to_char(o.observed_at AT TIME ZONE :tz, 'YYYY-MM-DD') AS day
   FROM observations o JOIN sources s ON s.id = o.source_id
-  WHERE s.local_only IS FALSE AND o.is_current GROUP BY 1, 2, 4
+  WHERE s.local_only IS FALSE GROUP BY 1, 2, 4
   UNION ALL
   SELECT s.provider, s.name, count(*) AS n,
          to_char(v.observed_at AT TIME ZONE :tz, 'YYYY-MM-DD') AS day
