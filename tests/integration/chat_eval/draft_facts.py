@@ -207,11 +207,13 @@ def coverage_report(
     }
 
 
-# Every observation row counts, not only ``is_current``: the chat counts the whole series history
-# (e.g. 17 BTCUSDT ticks in a day), and current-only counts gave wrong golds (2 instead of 17).
+# Every observation point counts, not only ``is_current``: the chat counts the whole series history
+# (e.g. 17 BTCUSDT ticks in a day), and current-only counts gave wrong golds (2 instead of 17). Points are
+# distinct observed_at values, so a re-collected revision of the same point is not counted twice.
 _SERIES_SQL = """
 SELECT s.provider, s.name, o.metric, coalesce(o.symbol, o.region, '') AS sub,
-       max(o.unit) AS unit, count(*) AS n, min(o.value) AS mn, max(o.value) AS mx,
+       max(o.unit) AS unit, count(DISTINCT o.observed_at) AS n,
+       min(o.value) AS mn, max(o.value) AS mx,
        avg(o.value) AS av, (array_agg(o.value ORDER BY o.observed_at DESC))[1] AS latest,
        min(o.observed_at) AS first_at, max(o.observed_at) AS latest_at
 FROM observations o JOIN sources s ON s.id = o.source_id
@@ -221,9 +223,14 @@ GROUP BY s.provider, s.name, o.metric, coalesce(o.symbol, o.region, '')
 
 # A source with observations is counted by observations only: its documents mirror them one to one
 # (cisa_kev: 200 + 200), and summing both doubled every day/month count.
+# Observation points are counted by distinct (series, observed_at): a source that re-collects the same event
+# stores one row per revision with the same observed_at (usgs: 36 rows for 9 events), and the fact sheet
+# must count the event once. Tick series such as binance keep one distinct observed_at per tick, so they
+# are unchanged.
 _DAYS_SQL = """
 SELECT provider, name, day, sum(n) AS n FROM (
-  SELECT s.provider, s.name, count(*) AS n,
+  SELECT s.provider, s.name,
+         count(DISTINCT (o.metric, coalesce(o.symbol, ''), coalesce(o.region, ''), o.observed_at)) AS n,
          to_char(o.observed_at AT TIME ZONE :tz, 'YYYY-MM-DD') AS day
   FROM observations o JOIN sources s ON s.id = o.source_id
   WHERE s.local_only IS FALSE GROUP BY 1, 2, 4

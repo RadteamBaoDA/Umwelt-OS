@@ -365,3 +365,41 @@ def test_question_naming_the_drafting_sample_is_rejected() -> None:
         "According to the fact sheet, how many documents are dated 2026-11-18?"
     )
     assert not HIDDEN_SAMPLE.search("Which CISA KEV listings are dated in July 2026?")
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "Trong mẫu có bao nhiêu bài viết trên 150000 lượt xem?",
+        "How many documents in the sample mention Hanoi?",
+        "What is the daily document count series for bbc_world?",
+        "What is the R1 row value?",
+    ],
+)
+def test_drafting_artefacts_in_question_are_rejected(q: str) -> None:
+    assert any("drafting sample" in r for r in reject_reasons(_draft(q=q), KEYS, NUMBERS))
+
+
+def test_row_label_in_gold_facts_is_rejected() -> None:
+    reasons = reject_reasons(_draft(gold_facts=("R1 is Ramayana: Part 1",)), KEYS, NUMBERS)
+    assert any("row alias" in r for r in reasons)
+
+
+def test_observation_question_on_documents_only_source_is_rejected() -> None:
+    draft = _draft(
+        q="What is the most recent observation value in the bbc_world series?",
+        source_scope=("bbc_world",),
+    )
+    reasons = reject_reasons(draft, KEYS, NUMBERS, docs_only_sources={"bbc_world"})
+    assert any("documents-only" in r for r in reasons)
+    assert reject_reasons(draft, KEYS, NUMBERS) == []
+
+
+def test_internal_snake_label_is_rejected_but_sampled_metric_kept() -> None:
+    corpus = "binance btcusdt metric iss_altitude 408"
+    kept = _draft(q="What is the latest iss_altitude?", source_scope=("binance",))
+    assert reject_reasons(kept, KEYS, NUMBERS, corpus=corpus) == []
+    artefact = _draft(q="What is the latest internal_label_x?", source_scope=("binance",))
+    assert any(
+        "internal label" in r for r in reject_reasons(artefact, KEYS, NUMBERS, corpus=corpus)
+    )

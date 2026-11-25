@@ -260,10 +260,43 @@ def find_duplicates(questions: Sequence[str]) -> set[int]:
 # The drafter shows the model a row sample; a question naming that sample ("in the sample", "these rows")
 # is unanswerable for a chat user, who only has the whole collected data.
 HIDDEN_SAMPLE = re.compile(
-    r"\b(?:the|this|these) (?:sample|rows|records shown)\b|\bin the rows\b|\bfact[- ]?sheet\b|"
-    r"dữ liệu mẫu|các dòng này|mẫu dữ liệu",
+    r"\b(?:the|this|these) (?:sample|rows|records shown)\b|\bin the (?:rows|sample)\b|\bfact[- ]?sheet\b|"
+    r"dữ liệu mẫu|các dòng này|mẫu dữ liệu|trong mẫu|"
+    r"\bdaily (?:document )?count series\b|\bdocument count series\b|\bR\d+\b",
     re.IGNORECASE,
 )
+# A row label (R1, R2...) the drafter invented; it names a sampled row, not a fact a user can see.
+_ROW_LABEL = re.compile(r"\bR\d+\b")
+# Observation wording: an observation or series question is unanswerable for a documents-only source.
+_OBS_ASK = re.compile(r"observations?|series|quan trắc", re.IGNORECASE)
+# snake_case identifiers; a question may use only those that appear in the sampled rows or as a source key.
+_SNAKE_TOKEN = re.compile(r"\b[a-z]+_[a-z0-9_]+\b")
+
+
+def _question_reasons(
+    draft: Draft, sources: Collection[str], corpus: str | None, docs_only: Collection[str]
+) -> list[str]:
+    """Reasons a non-empty question text must be dropped (pure).
+
+    ``corpus`` is the lower-cased text of the sampled rows and source keys; None skips the label rule.
+    ``docs_only`` are the source keys whose sample holds no observation rows.
+    """
+    reasons: list[str] = []
+    if HIDDEN_SAMPLE.search(draft.q):
+        reasons.append("question refers to the drafting sample, which the chat user cannot see")
+    if set(draft.source_scope) & set(docs_only) and _OBS_ASK.search(draft.q):
+        reasons.append("asks for observations of a documents-only source")
+    if corpus is not None:
+        unknown = sorted(
+            {
+                t
+                for t in _SNAKE_TOKEN.findall(draft.q.lower())
+                if t not in corpus and t not in sources
+            }
+        )
+        if unknown:
+            reasons.append(f"internal label not in the sampled rows: {', '.join(unknown)}")
+    return reasons
 
 
 def reject_reasons(
@@ -271,12 +304,17 @@ def reject_reasons(
     keys: frozenset[str],
     numbers: Sequence[float],
     sources: Collection[str] = (),
+    *,
+    corpus: str | None = None,
+    docs_only_sources: Collection[str] = (),
 ) -> list[str]:
     """Why ``draft`` must be dropped; an empty list means it is kept (pure).
 
     ``keys`` are the gold keys of the rows shown in the same batch and ``numbers`` every figure in
     those rows. ``sources`` are the snapshot's source keys; when given, a non-empty draft whose
     ``source_scope`` names another key is dropped (an empty draft is normalised by ``_accept`` instead).
+    ``corpus`` (lower-cased sampled text) and ``docs_only_sources`` enable the artefact rules: internal
+    snake_case labels and observation questions on documents-only sources.
     A question that fails any rule is dropped with its reason, never repaired.
     """
     reasons: list[str] = []
@@ -286,8 +324,10 @@ def reject_reasons(
         ]
     if not draft.q.strip():
         reasons.append("empty question")
-    elif HIDDEN_SAMPLE.search(draft.q):
-        reasons.append("question refers to the drafting sample, which the chat user cannot see")
+    else:
+        reasons += _question_reasons(draft, sources, corpus, docs_only_sources)
+    if any(_ROW_LABEL.search(item) for item in draft.gold_facts + draft.texts):
+        reasons.append("drafter row alias leaked into gold facts or texts")
     if draft.lang not in ("en", "vi"):
         reasons.append(f"lang {draft.lang!r} is not en or vi")
     for key in draft.gold_keys + draft.gold_obs:
@@ -370,7 +410,11 @@ CATEGORY_RULES = (
     "number that only appears in the question, such as 'last 3 days'), \"texts\" (always []), "
     '"empty" (true only for no-data questions), "source_scope" (source keys of the rows shown only; [] for a question about a provider that is not collected). '
     "Row labels are R1, R2... exactly as shown; never write row text or ids in gold fields. "
-    "Use only labels and figures that appear in the rows. Never use the character | in any string."
+    "Use only labels and figures that appear in the rows. Never use the character | in any string. "
+    "Ask only about what a user can see in the collected data (titles, values, dates, named sources). "
+    "Never mention series, fact sheets, samples, row labels (R1...), or an observation value for a news "
+    "or document feed. Name the source in the question. A singular question must have exactly one answer "
+    "across the whole source."
 )
 
 CROSS_LINGUAL_RULE = (
@@ -608,6 +652,14 @@ def _accept(
     batch_numbers = tuple(n for s in batch for n in s.numbers)
     table = row_aliases(batch)
     by_key = {s.key: s for s in batch}
+    # A question may name only what the sampled rows or source keys contain (the artefact rule).
+    corpus = " ".join(f"{s.source_key} {s.text}" for s in batch).lower()
+    # A source whose sampled rows are all documents has no observations to ask about.
+    docs_only = {
+        k
+        for k in {s.source_key for s in batch}
+        if all(s.kind == "doc" for s in batch if s.source_key == k)
+    }
     kept: list[tuple[Draft, str]] = []
     for draft in drafts:
         resolved, reasons = resolve_gold(draft, table)
@@ -621,7 +673,9 @@ def _accept(
         checked = (
             replace(resolved, nums=()) if facts and resolved.cat in AGGREGATE_CATS else resolved
         )
-        reasons += reject_reasons(checked, keys, numbers, sources)
+        reasons += reject_reasons(
+            checked, keys, numbers, sources, corpus=corpus, docs_only_sources=docs_only
+        )
         reasons += fact_reasons(resolved.cat, resolved.nums, facts)
         reasons += language_reasons(resolved, gold_rows)
         if reasons:

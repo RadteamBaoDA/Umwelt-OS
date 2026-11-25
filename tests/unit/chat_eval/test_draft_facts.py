@@ -129,3 +129,14 @@ def test_draft_per_source_rewrites_nothing_but_returns_coverage_entries() -> Non
     assert [d.cat for d, _ in accepted] == ["latest_value"]
     assert any("not in fact sheet" in n for n in notes)
     assert isinstance(accepted[0][0], Draft)
+
+
+def test_fact_sheet_counts_distinct_observation_points() -> None:
+    # Re-collected revisions share observed_at; counting rows doubled or quintupled usgs and ioda counts.
+    from tests.integration.chat_eval.draft_facts import _DAYS_SQL, _SERIES_SQL
+
+    assert "count(DISTINCT o.observed_at)" in _SERIES_SQL
+    assert (
+        "count(DISTINCT (o.metric, coalesce(o.symbol, ''), coalesce(o.region, ''), o.observed_at))"
+        in (_DAYS_SQL)
+    )
