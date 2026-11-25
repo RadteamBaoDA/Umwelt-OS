@@ -69,6 +69,8 @@ _NUM_RE = re.compile(
     r"(?:\s?(?P<suf>%|k|mn|m|bn|b|million|billion|thousand|triệu|tỷ|nghìn|ngàn|tr)(?!\w))?",
     re.IGNORECASE,
 )
+# Known side only: digits glued to a letter ("M4.7", "Kp1") that _NUM_RE's lookbehind skips.
+_GLUED_NUM_RE = re.compile(r"(?<=[A-Za-z])(\d+(?:[.,]\d+)?)")
 # Real month names only (a prefix match would swallow "decreased", "market", "separate"). Bare "may" is
 # also a verb, so it counts as a month only with a year or a day range after it ("May 2026", "May 20-24").
 _MONTHS = (
@@ -81,6 +83,8 @@ _COMMON_SKIPS = [
     re.compile(p, re.IGNORECASE)
     for p in (
         r"(?:https?://|www\.)[^\s<>)\]]+",  # URLs: ids, dates and ports in a link are not claims
+        # Bare domains with a digit label ("163.com"): the digits name a site, not a data value.
+        r"\b[\w-]*\d[\w-]*(?:\.[\w-]+)*\.(?:com|net|org|cn|vn|io|gov|edu|info|co|uk|jp|de|ru)\b",
         r"\[\d+(?:\s*[,\-–]\s*\d+)*\]",  # citation markers
         r"\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
         # An optional leading day range ("17–24/11", "17–24/11/2026") is part of the date, not a stray number.
@@ -296,12 +300,17 @@ class KnownNumbers:
         """Remember every number in free text (no skips: dates/ids only add harmless known values).
 
         A ``lat,lon`` coordinate label also adds both halves (en-US "10.82" and vi-VN "10,82" forms).
+        Numbers glued to a preceding letter ("M4.7") are learned too; the answer-side parser still skips them.
         """
         for coord in _COORD_RE.finditer(text[:_MAX_TEXT]):
             for half in coord.groups():
                 self.add_value(float(half.replace(",", ".")))
         for m in _NUM_RE.finditer(text[:_MAX_TEXT]):
             for value, _tol in _readings(m.group("body"), m.group("suf")):
+                self.add_value(value)
+        # Evidence labels such as "M4.7" glue the figure to a letter; learning them is the harmless direction.
+        for m in _GLUED_NUM_RE.finditer(text[:_MAX_TEXT]):
+            for value, _tol in _readings(m.group(1), None):
                 self.add_value(value)
 
     def add_json(self, node: Any, *, depth: int = 0) -> None:

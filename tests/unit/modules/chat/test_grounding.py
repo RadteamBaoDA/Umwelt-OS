@@ -309,3 +309,17 @@ def test_digits_inside_identifier_metrics_are_known() -> None:
     known = _known({"rows": [{"metric": "temperature_2m", "value": 31.4}]})
     assert _unverified("The temperature at 2 m was 31.4 degrees.", known) == []
     assert _unverified("The temperature at 3 m was 31.4 degrees.", known) == ["3 m"]
+
+
+def test_known_side_learns_number_glued_to_letter() -> None:
+    """Evidence "M4.7" makes 4.7 verifiable without making 47 known."""
+    known = _known(text="Earthquake M4.7 18 km")
+    assert _unverified("magnitude 4.7", known) == []
+    assert _unverified("magnitude 47", known) == ["47"]
+
+
+def test_bare_domain_digits_are_not_claims() -> None:
+    """A bare domain such as 163.com is skipped; plain decimals are still extracted."""
+    assert g.extract_numbers("trên 163.com với") == []
+    assert g.extract_numbers("giá 163.5 đô")
+    assert g.extract_numbers("4.7 [1]")
