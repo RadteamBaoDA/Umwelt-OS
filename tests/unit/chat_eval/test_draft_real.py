@@ -361,4 +361,7 @@ def test_question_naming_the_drafting_sample_is_rejected() -> None:
 
     assert HIDDEN_SAMPLE.search("Which listings in the sample are dated in July 2026?")
     assert HIDDEN_SAMPLE.search("Which BMKG earthquake in these rows was the strongest?")
+    assert HIDDEN_SAMPLE.search(
+        "According to the fact sheet, how many documents are dated 2026-11-18?"
+    )
     assert not HIDDEN_SAMPLE.search("Which CISA KEV listings are dated in July 2026?")

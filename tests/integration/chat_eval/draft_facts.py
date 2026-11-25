@@ -88,7 +88,8 @@ def build_fact_sheet(
 ) -> FactSheet:
     """Assemble a source's fact sheet from SQL results (pure).
 
-    ``days`` maps ``YYYY-MM-DD`` (snapshot timezone) to a row count; month counts are summed from it,
+    ``days`` maps ``YYYY-MM-DD`` (snapshot timezone) to an observation count, or a document count for a
+    source without observations; month counts are summed from it,
     and only the ``MAX_DAYS`` newest days are listed. ``edges`` are ``(label, time, title)`` for the
     newest and oldest document. Every number written into a line is also in ``figures``.
     """
@@ -100,10 +101,11 @@ def build_fact_sheet(
     months: dict[str, int] = {}
     for day, n in days.items():
         months[day[:7]] = months.get(day[:7], 0) + n
-    lines += [f"month {m}: {n} rows" for m, n in sorted(months.items())]
+    unit = "observations" if observations else "documents"  # what ``days`` counts (see _DAYS_SQL)
+    lines += [f"month {m}: {n} {unit}" for m, n in sorted(months.items())]
     figures += months.values()
     for day in sorted(days, reverse=True)[:MAX_DAYS]:
-        lines.append(f"day {day}: {days[day]} rows")
+        lines.append(f"day {day}: {days[day]} {unit}")
         figures.append(days[day])
     lines += [f"{label}: {_local(at)} :: {title}" for label, at, title in edges]
     return FactSheet(skey, tuple(lines), tuple(float(f) for f in figures))
@@ -217,6 +219,8 @@ WHERE s.local_only IS FALSE AND o.value IS NOT NULL
 GROUP BY s.provider, s.name, o.metric, coalesce(o.symbol, o.region, '')
 """
 
+# A source with observations is counted by observations only: its documents mirror them one to one
+# (cisa_kev: 200 + 200), and summing both doubled every day/month count.
 _DAYS_SQL = """
 SELECT provider, name, day, sum(n) AS n FROM (
   SELECT s.provider, s.name, count(*) AS n,
@@ -229,7 +233,9 @@ SELECT provider, name, day, sum(n) AS n FROM (
   FROM documents d
   JOIN document_versions v ON v.document_id = d.id AND v.version_number = d.current_version
   JOIN sources s ON s.id = d.source_id
-  WHERE s.local_only IS FALSE GROUP BY 1, 2, 4
+  WHERE s.local_only IS FALSE
+    AND NOT EXISTS (SELECT 1 FROM observations o2 WHERE o2.source_id = s.id)
+  GROUP BY 1, 2, 4
 ) t GROUP BY provider, name, day
 """
 

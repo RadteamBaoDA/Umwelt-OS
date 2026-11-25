@@ -260,7 +260,7 @@ def find_duplicates(questions: Sequence[str]) -> set[int]:
 # The drafter shows the model a row sample; a question naming that sample ("in the sample", "these rows")
 # is unanswerable for a chat user, who only has the whole collected data.
 HIDDEN_SAMPLE = re.compile(
-    r"\b(?:the|this|these) (?:sample|rows|records shown)\b|\bin the rows\b|"
+    r"\b(?:the|this|these) (?:sample|rows|records shown)\b|\bin the rows\b|\bfact[- ]?sheet\b|"
     r"dữ liệu mẫu|các dòng này|mẫu dữ liệu",
     re.IGNORECASE,
 )
