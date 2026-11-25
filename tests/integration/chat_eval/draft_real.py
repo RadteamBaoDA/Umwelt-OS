@@ -1,11 +1,13 @@
 """Draft real-data chat eval questions from a frozen collection snapshot, for owner review.
 
-Usage: ``python -m tests.integration.chat_eval.draft_real <snapshot-dir> [--n 150]``.
+Usage: ``python -m tests.integration.chat_eval.draft_real <snapshot-dir> [--per-source 3] [--rpm 20]``.
 
-It reads the live collection DB (``EVAL_COLLECT_DSN``) that ``snapshot_meta`` described, samples
-current documents and observations stratified by source and day, asks the chat model for one batch of
-questions per category, validates every draft against the sampled rows, and writes ``questions.csv``
-(utf-8-sig, git-ignored with its snapshot). Nothing is graded here; the owner sets ``decision``.
+It reads the live collection DB (``EVAL_COLLECT_DSN``) that ``snapshot_meta`` described and drafts
+``--per-source`` questions for EVERY source with data from that source's own rows, plus cross-source
+(multi_source, empty) sets. Aggregate figures must equal SQL-exact fact-sheet numbers
+(``draft_facts``); other figures are validated against the sampled rows. It writes ``questions.csv``
+(utf-8-sig, every row ``decision=accept``) and ``coverage.json``, and exits non-zero when a source
+with data ends with no accepted question of its own. Nothing is graded here.
 """
 
 from __future__ import annotations
@@ -32,14 +34,27 @@ import httpx
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from tests.integration.chat_eval.draft_facts import (
+    AGGREGATE_CATS,
+    FactSheet,
+    coverage_report,
+    fact_reasons,
+    load_fact_sheets,
+    plan_quota,
+)
 from tests.integration.chat_eval.hybrid import mask_secrets
 from tests.integration.chat_eval.judge import load_env_file
+from tests.integration.chat_eval.pacing import StartPacer
 from tests.integration.chat_eval.snapshot_meta import DEFAULT_DSN, TZ_NAME, source_key
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 ENV_FILE = REPO_ROOT / ".env.e2e-real"
 TIMEOUT_S = 120.0
-BATCH_SAMPLE = 40  # rows shown to the model per category call
+SMALL_SOURCE_ROWS = 60  # a source with at most this many rows is shown whole
+SOURCE_SAMPLE = 40  # rows shown for a larger source: newest first, then spread across days
+NEWEST_FIRST = 10
+EXCERPT_CHARS = 400  # row text shown to the model per row
+RETRIES = 2  # extra model calls per batch when too few drafts survive validation
 PREVIEW_CHARS = 300
 REL_TOL = 0.005  # a drafted figure must sit within 0.5% of a sampled value
 CSV_COLUMNS = (
@@ -312,8 +327,10 @@ def _draft_from_item(item: Mapping[str, Any], cat: str) -> Draft:
     )
 
 
-def parse_drafts(raw: str, cat: str) -> list[Draft]:
+def parse_drafts(raw: str, cat: str | None = None) -> list[Draft]:
     """Parse the model reply into drafts for ``cat`` (pure).
+
+    With ``cat`` None each item's own ``"cat"`` field names its category (blank when missing).
 
     Accepts a bare JSON array or one wrapped in a Markdown fence. Raises ValueError when no JSON
     array is present; non-object items are skipped rather than failing the whole batch.
@@ -327,7 +344,11 @@ def parse_drafts(raw: str, cat: str) -> list[Draft]:
         raise ValueError(f"reply is not valid JSON: {exc.msg}") from None
     if not isinstance(payload, list):
         raise ValueError("reply is not a JSON array")
-    return [_draft_from_item(item, cat) for item in payload if isinstance(item, dict)]
+    return [
+        _draft_from_item(item, cat if cat is not None else str(item.get("cat", "")).strip())
+        for item in payload
+        if isinstance(item, dict)
+    ]
 
 
 CATEGORY_RULES = (
@@ -430,12 +451,6 @@ def write_questions(path: Path, rows: Sequence[Mapping[str, str]]) -> Path:
     return path
 
 
-def scaled_targets(n: int) -> dict[str, int]:
-    """Per-category question counts for a total of about ``n`` (pure); each category gets at least one."""
-    base_total = sum(count for count, _ in CATEGORIES.values())
-    return {cat: max(1, round(count * n / base_total)) for cat, (count, _) in CATEGORIES.items()}
-
-
 def anchor_local_text(anchor: datetime) -> str:
     """The snapshot clock in the production chat format, ``YYYY-MM-DD HH:MM (tz)`` (pure)."""
     local = anchor.astimezone(ZoneInfo(TZ_NAME))
@@ -497,6 +512,7 @@ FROM documents d
 JOIN document_versions v ON v.document_id = d.id AND v.version_number = d.current_version
 JOIN sources s ON s.id = d.source_id
 WHERE s.local_only IS FALSE AND d.external_id IS NOT NULL
+ORDER BY v.observed_at DESC
 """
 
 OBS_SQL = """
@@ -505,6 +521,7 @@ SELECT s.name, s.provider, o.external_id, o.metric, o.symbol, o.region, o.value,
 FROM observations o
 JOIN sources s ON s.id = o.source_id
 WHERE s.local_only IS FALSE AND o.is_current
+ORDER BY o.observed_at DESC
 """
 
 
@@ -566,13 +583,15 @@ def _accept(
     batch: Sequence[Sample],
     notes: list[str],
     sources: Collection[str] = (),
+    facts: FactSheet | None = None,
 ) -> list[tuple[Draft, str]]:
     """Keep drafts that pass the batch validators; append one note per rejection (pure).
 
     Gold aliases are mapped to real keys first. With ``sources`` given, an empty draft loses scope keys
     outside it (it then runs unscoped) and a non-empty draft naming one is rejected. A figure is valid when it matches a sampled number
     or an aggregate over the draft's own gold rows. Returns ``(draft, evidence_text)`` pairs, where
-    evidence is the first gold row's text.
+    evidence is the first gold row's text. With ``facts``, a ``range_aggregate`` draft's figures are
+    checked against the fact sheet only (SQL-exact), not against sampled numbers.
     """
     keys = frozenset(s.key for s in batch)
     batch_numbers = tuple(n for s in batch for n in s.numbers)
@@ -588,7 +607,11 @@ def _accept(
             )
         gold_rows = [by_key[k] for k in resolved.gold_keys + resolved.gold_obs if k in by_key]
         numbers = (*batch_numbers, *aggregate_figures(gold_rows))
-        reasons += reject_reasons(resolved, keys, numbers, sources)
+        checked = (
+            replace(resolved, nums=()) if facts and resolved.cat in AGGREGATE_CATS else resolved
+        )
+        reasons += reject_reasons(checked, keys, numbers, sources)
+        reasons += fact_reasons(resolved.cat, resolved.nums, facts)
         reasons += language_reasons(resolved, gold_rows)
         if reasons:
             notes.append(f"{draft.cat}: dropped {draft.q[:60]!r}: {'; '.join(reasons)}")
@@ -598,75 +621,303 @@ def _accept(
     return kept
 
 
-async def draft_rows(
+def source_sample(rows: Sequence[Sample], rng: random.Random) -> list[Sample]:
+    """The rows of one source shown to the model (pure given ``rng``).
+
+    ``rows`` are newest first. A source with at most ``SMALL_SOURCE_ROWS`` rows is shown whole;
+    a larger one gives its ``NEWEST_FIRST`` newest rows plus a day-stratified spread of the rest up to
+    ``SOURCE_SAMPLE`` rows, so the latest value is always visible.
+    """
+    if len(rows) <= SMALL_SOURCE_ROWS:
+        return list(rows)
+    head = list(rows[:NEWEST_FIRST])
+    return head + stratified_sample(rows[NEWEST_FIRST:], SOURCE_SAMPLE - NEWEST_FIRST, rng)
+
+
+def build_source_prompt(
+    skey: str,
+    anchor_local: str,
     samples: Sequence[Sample],
-    n: int,
-    anchor: datetime,
+    sheet: FactSheet,
+    slots: Sequence[tuple[str, str]],
+) -> list[dict[str, str]]:
+    """Chat messages asking for one question per ``(category, lang)`` slot over one source (pure).
+
+    The user message carries the SQL-exact fact sheet, the slot list with category hints, and the
+    row sample (aliases R1..Rn, text cut to ``EXCERPT_CHARS``). Aggregate and count figures must be
+    copied from the fact sheet; ``source_scope`` is always ``[skey]``.
+    """
+    rows = "\n".join(
+        f"- {label} :: {s.text[:EXCERPT_CHARS]}" for label, s in row_aliases(samples).items()
+    )
+    wanted = "\n".join(
+        f"{i}. cat={cat} lang={lang} ({CATEGORIES[cat][1]})"
+        for i, (cat, lang) in enumerate(slots, start=1)
+    )
+    user = (
+        f"Today is {anchor_local}. Source: {skey}. Write exactly one item per slot below; each item "
+        f'also has a "cat" key holding the slot category and "lang" the slot language. '
+        f'"source_scope" is ["{skey}"]. Any count, min, max, average or latest figure in "nums" '
+        f"MUST be copied from the fact sheet; ask range_aggregate questions only about figures in "
+        f"it. {CROSS_LINGUAL_RULE}\n\nSlots:\n{wanted}\n\nFact sheet (exact, over all data):\n"
+        f"{sheet.render()}\n\nRows (a sample):\n{rows}"
+    )
+    return [{"role": "system", "content": CATEGORY_RULES}, {"role": "user", "content": user}]
+
+
+async def _ask(
+    complete: Completer, messages: list[dict[str, str]], notes: list[str], label: str
+) -> list[Draft]:
+    """One model call parsed into drafts; a failed call or unparseable reply gives ``[]`` + a note."""
+    try:
+        return parse_drafts(await complete(messages))
+    except (ValueError, RuntimeError) as exc:
+        notes.append(f"{label}: reply rejected: {exc}")
+        return []
+
+
+async def draft_per_source(
+    skey: str,
+    samples: Sequence[Sample],
+    sheet: FactSheet,
+    slots: Sequence[tuple[str, str]],
+    anchor_text: str,
     complete: Completer,
     notes: list[str],
     sources: Collection[str] = (),
-) -> list[dict[str, str]]:
-    """Run one batch per category and return accepted CSV rows, deduplicated across batches.
+) -> list[tuple[Draft, str]]:
+    """Accepted ``(draft, evidence)`` pairs for one source, asking again for missing slots.
 
-    The RNG is seeded from the anchor so the same snapshot always yields the same sample batches.
-    A category whose reply cannot be parsed contributes nothing and a note records why. ``sources`` are the
-    snapshot's source keys, used to validate each draft's ``source_scope`` (see ``_accept``).
+    Makes one call, then up to ``RETRIES`` more while slots remain unfilled. Each draft is forced
+    to ``source_scope=(skey,)``, must use a still-open slot category, and passes ``_accept`` with
+    the fact sheet (aggregate figures SQL-exact). A source that ends with nothing is noted, not raised.
     """
-    rng = seeded_rng(anchor.isoformat())
-    anchor_text = anchor_local_text(anchor)
-    accepted: list[tuple[Draft, str]] = []
-    for cat, count in scaled_targets(n).items():
-        batch = stratified_sample(samples, BATCH_SAMPLE, rng)
-        try:
-            drafts = parse_drafts(await complete(build_prompt(cat, anchor_text, batch, count)), cat)
-        except ValueError as exc:
-            notes.append(f"{cat}: reply rejected: {exc}")
-            continue
-        accepted.extend(_accept(drafts, batch, notes, sources))
-    dupes = find_duplicates([d.q for d, _ in accepted])
+    open_cats = [cat for cat, _ in slots]
+    kept: list[tuple[Draft, str]] = []
+    for _ in range(RETRIES + 1):
+        if not open_cats:
+            break
+        todo = [slot for slot in slots if slot[0] in open_cats]
+        drafts = await _ask(
+            complete, build_source_prompt(skey, anchor_text, samples, sheet, todo), notes, skey
+        )
+        drafts = [replace(d, source_scope=(skey,)) for d in drafts if d.cat in open_cats]
+        seen = {d.q for d, _ in kept}
+        for draft, evidence in _accept(drafts, samples, notes, sources, sheet):
+            if draft.cat in open_cats and draft.q not in seen:
+                open_cats.remove(draft.cat)
+                seen.add(draft.q)
+                kept.append((draft, evidence))
+    if not kept:
+        notes.append(f"{skey}: no question accepted after {RETRIES} retries")
+    return kept
+
+
+def source_pairs(keys: Sequence[str], count: int, rng: random.Random) -> list[tuple[str, str]]:
+    """``count`` pairs of different sources, shuffled round-robin so each appears at most twice (pure).
+
+    Walks a shuffled copy of ``keys`` pairing neighbours; when the list is used up it is reshuffled
+    for a second pass. Fewer than two keys give no pairs.
+    """
+    if len(keys) < 2:
+        return []
+    pairs: list[tuple[str, str]] = []
+    while len(pairs) < count:
+        order = rng.sample(list(keys), len(keys))
+        pairs += [(order[i], order[i + 1]) for i in range(0, len(order) - 1, 2)]
+    return pairs[:count]
+
+
+async def draft_cross(
+    by_source: Mapping[str, Sequence[Sample]],
+    anchor_text: str,
+    rng: random.Random,
+    complete: Completer,
+    notes: list[str],
+    multi: int,
+    empty: int,
+) -> list[tuple[Draft, str]]:
+    """The cross-source questions: ``multi`` multi_source pairs and ``empty`` no-data items.
+
+    A multi_source draft must name two different sources in ``source_scope`` and is asked per pair
+    (rows of both sources shown, up to ``RETRIES`` retries). The empty set is one batch over the newest
+    row of every source, retried until ``empty`` items survive; its scope keys are checked by ``_accept``.
+    """
+    sources = frozenset(by_source)
+    kept: list[tuple[Draft, str]] = []
+    for a, b in source_pairs(sorted(sources), multi, rng):
+        batch = [*by_source[a][:8], *by_source[b][:8]]
+        for _ in range(RETRIES + 1):
+            drafts = await _ask(
+                complete, build_prompt("multi_source", anchor_text, batch, 1), notes, "multi"
+            )
+            drafts = [replace(d, cat="multi_source") for d in drafts]
+            good = [
+                x
+                for x in _accept(drafts, batch, notes, sources)
+                if len(set(x[0].source_scope)) >= 2
+            ]
+            if good:
+                kept.append(good[0])
+                break
+    newest = [rows[0] for _, rows in sorted(by_source.items()) if rows]
+    got: list[tuple[Draft, str]] = []
+    for _ in range(RETRIES + 1):
+        if len(got) >= empty:
+            break
+        drafts = await _ask(
+            complete, build_prompt("empty", anchor_text, newest, empty - len(got)), notes, "empty"
+        )
+        drafts = [replace(d, cat="empty") for d in drafts]
+        got += _accept(drafts, newest, notes, sources)
+    return kept + got[:empty]
+
+
+def classify_sources(by_source: Mapping[str, Sequence[Sample]]) -> tuple[set[str], set[str]]:
+    """``(filterable, vietnamese)`` source keys from their sampled rows (pure).
+
+    Filterable: at least half the document rows carry a ``Label: number`` pair (e.g. a BMKG
+    "Magnitude: 5.3"), so an attribute filter is askable. Vietnamese: most rows contain Vietnamese letters.
+    """
+    filterable: set[str] = set()
+    vietnamese: set[str] = set()
+    for key, rows in by_source.items():
+        docs = [s for s in rows if s.kind == "doc"]
+        if docs and sum(bool(re.search(r"\w: ?-?\d", s.text)) for s in docs) * 2 >= len(docs):
+            filterable.add(key)
+        if rows and sum(is_vietnamese(s.text) for s in rows) * 2 > len(rows):
+            vietnamese.add(key)
+    return filterable, vietnamese
+
+
+def finalize_rows(
+    accepted: Sequence[tuple[Draft, str, str]],
+) -> tuple[list[dict[str, str]], list[tuple[str, str]]]:
+    """CSV rows (all ``decision=accept``, duplicates dropped) and coverage entries (pure).
+
+    ``accepted`` is ``(draft, evidence, origin_source)``; origin is blank for cross-source drafts.
+    Coverage entries are ``(source_key, category)``: the origin source, or every ``source_scope`` key.
+    """
+    dupes = find_duplicates([d.q for d, _, _ in accepted])
     counters: dict[str, int] = {}
     rows: list[dict[str, str]] = []
-    for i, (draft, evidence) in enumerate(accepted):
+    entries: list[tuple[str, str]] = []
+    for i, (draft, evidence, origin) in enumerate(accepted):
         if i in dupes:
-            notes.append(f"duplicate dropped: {draft.q[:60]!r}")
             continue
         counters[draft.cat] = counters.get(draft.cat, 0) + 1
         row_id = f"r_{draft.cat}_{counters[draft.cat]:03d}_{draft.lang}"
-        rows.append(to_row(draft, row_id, evidence))
-    return rows
+        rows.append({**to_row(draft, row_id, evidence), "decision": "accept"})
+        entries += [(k, draft.cat) for k in ([origin] if origin else draft.source_scope)]
+    return rows, entries
 
 
-async def run(snapdir: Path, n: int, dsn: str, env: Mapping[str, str]) -> Path:
-    """Draft questions for the snapshot in ``snapdir`` and write ``questions.csv`` beside it."""
+async def draft_all(
+    by_source: Mapping[str, Sequence[Sample]],
+    sheets: Mapping[str, FactSheet],
+    stats: Mapping[str, Mapping[str, int]],
+    anchor: datetime,
+    complete: Completer,
+    notes: list[str],
+    per_source: int,
+    multi: int = 15,
+    empty: int = 12,
+) -> tuple[list[dict[str, str]], list[tuple[str, str]]]:
+    """Draft the per-source questions for every source with data, then the cross-source sets.
+
+    Sources are processed in sorted order with an RNG seeded from the anchor, so one snapshot
+    yields the same samples and slots. Returns ``finalize_rows`` output.
+    """
+    rng = seeded_rng(anchor.isoformat())
+    anchor_text = anchor_local_text(anchor)
+    sampled = {k: source_sample(by_source.get(k, []), rng) for k in sorted(stats)}
+    filterable, vietnamese = classify_sources(sampled)
+    plan = plan_quota(stats, per_source, filterable=filterable, vi_sources=vietnamese)
+    sources = frozenset(plan)
+    accepted: list[tuple[Draft, str, str]] = []
+    for key, slots in plan.items():
+        got = await draft_per_source(
+            key, sampled[key], sheets[key], slots, anchor_text, complete, notes, sources
+        )
+        accepted += [(d, e, key) for d, e in got]
+    cross = await draft_cross(
+        {k: v for k, v in sampled.items() if k in plan and v},
+        anchor_text,
+        rng,
+        complete,
+        notes,
+        multi,
+        empty,
+    )
+    accepted += [(d, e, "") for d, e in cross]
+    return finalize_rows(accepted)
+
+
+def paced(complete: Completer, pacer: StartPacer) -> Completer:
+    """``complete`` that waits for a ``pacer`` slot before every call (async wrapper)."""
+
+    async def inner(messages: list[dict[str, str]]) -> str:
+        await pacer.acquire()
+        return await complete(messages)
+
+    return inner
+
+
+async def run(
+    snapdir: Path, per_source: int, rpm: int, dsn: str, env: Mapping[str, str]
+) -> tuple[Path, dict[str, object]]:
+    """Draft the question set for ``snapdir`` and write ``questions.csv`` and ``coverage.json``.
+
+    Reads meta.json (anchor, source stats) and the collection DB (read-only), makes about one model
+    call per source (paced to ``rpm`` per minute), and returns the CSV path and the coverage report.
+    Model failures become notes, not exceptions; the caller decides the exit code from the report.
+    """
     meta = json.loads((snapdir / "meta.json").read_text(encoding="utf-8"))
     anchor = datetime.fromisoformat(meta["anchor_utc"])
+    stats = {
+        k: v
+        for k, v in meta["source_stats"].items()
+        if v.get("documents", 0) + v.get("observations", 0) > 0
+    }
     engine = create_async_engine(dsn)
     try:
         samples = await load_samples(engine)
+        sheets = await load_fact_sheets(engine, stats)
     finally:
         await engine.dispose()
+    by_source: dict[str, list[Sample]] = {}
+    for s in samples:
+        by_source.setdefault(s.source_key, []).append(s)
     notes: list[str] = []
-    rows = await draft_rows(
-        samples, n, anchor, partial(complete_chat, env=env), notes, meta["sources"].keys()
-    )
+    complete = paced(partial(complete_chat, env=env), StartPacer(rpm))
+    rows, entries = await draft_all(by_source, sheets, stats, anchor, complete, notes, per_source)
     for note in notes:
         print(note, file=sys.stderr)
-    print(f"{len(rows)} accepted of about {n}; {len(notes)} note(s)", file=sys.stderr)
-    return write_questions(snapdir / "questions.csv", rows)
+    report = coverage_report(entries, set(stats))
+    (snapdir / "coverage.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    print(f"{len(rows)} accepted; zero: {report['zero_accepted']}", file=sys.stderr)
+    return write_questions(snapdir / "questions.csv", rows), report
 
 
 def main(argv: list[str]) -> int:
-    """CLI entry: ``draft_real <snapshot-dir> [--n N]``; returns a process exit code."""
+    """CLI entry: ``draft_real <snapshot-dir> [--per-source N] [--rpm N]``.
+
+    Returns 1 when any source with data has no accepted question of its own (see coverage.json),
+    else 0.
+    """
     use_utf8_console()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("snapdir", type=Path)
-    parser.add_argument("--n", type=int, default=150)
+    parser.add_argument("--per-source", type=int, default=3)
+    parser.add_argument("--rpm", type=int, default=20)
     args = parser.parse_args(argv)
     dsn = os.environ.get("EVAL_COLLECT_DSN", DEFAULT_DSN)
     env = load_env_file(ENV_FILE)
-    out = asyncio.run(run(args.snapdir, args.n, dsn, env))
+    out, report = asyncio.run(run(args.snapdir, args.per_source, args.rpm, dsn, env))
     print(out)
-    return 0
+    return 1 if report["zero_accepted"] else 0
 
 
 if __name__ == "__main__":

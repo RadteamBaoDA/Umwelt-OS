@@ -147,29 +147,6 @@ def test_build_prompt_states_anchor_and_lists_sample_keys() -> None:
     assert "5" in body
 
 
-def test_draft_rows_maps_aliases_back_to_real_keys() -> None:
-    import asyncio
-    from datetime import UTC, datetime
-
-    from tests.integration.chat_eval.draft_real import draft_rows
-
-    samples = [_obs("binance", 7, 67500.0), _obs("binance", 8, 67000.0)]
-    calls = 0
-
-    async def fake_complete(messages: list[dict[str, str]]) -> str:
-        nonlocal calls
-        calls += 1
-        return f'[{{"q": "Price {calls}?", "lang": "en", "gold_obs": ["R1"], "nums": [67500]}}]'
-
-    notes: list[str] = []
-    anchor = datetime(2026, 11, 24, tzinfo=UTC)
-    rows = asyncio.run(draft_rows(samples, 8, anchor, fake_complete, notes))
-    # R1 is whichever row the seeded sampler places first, so either real key is correct.
-    assert rows, notes
-    assert all(row["gold_obs"] in {"binance/7", "binance/8"} for row in rows)
-    assert not any(row["gold_obs"].startswith("R") for row in rows)
-
-
 def _sample(source: str, day: str, idx: int) -> Sample:
     """A minimal sample row for one (source, day) stratum."""
     return Sample(
