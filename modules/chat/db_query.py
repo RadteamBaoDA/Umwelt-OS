@@ -37,6 +37,7 @@ from modules.chat._db_aggregates import (
     _document_total_count,
     _observation_aggregates,
     _observation_total_count,
+    _select_ranked_documents,
     _select_structured_documents,
 )
 from modules.chat._db_attributes import (
@@ -126,6 +127,9 @@ class QueryCollectedDataArgs(BaseModel):
     date_to: str | None = Field(default=None, max_length=64)
     current_only: bool = True
     aggregation: Literal["none", "avg", "min", "max", "sum", "count"] = "none"
+    # Plain label ('Views', 'Depth (km)'): no regex metacharacters, so it is safe to escape and bind.
+    rank_by: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9 ()/_.\-]{0,39}$")
+    rank_order: Literal["desc", "asc"] = "desc"
     sql_query: str | None = Field(default=None, max_length=MAX_SQL_LENGTH)
     limit: int = Field(default=25, ge=1, le=MAX_DB_QUERY_ROWS)
 
@@ -214,6 +218,15 @@ def _db_query_base_properties() -> dict[str, Any]:
             "enum": ["none", "avg", "min", "max", "sum", "count"],
             "description": "Optional SQL aggregation over observation values grouped by provider, metric, symbol, unit. Without date_from/date_to it covers the last 90 days (the result says so). With target documents, count returns document_count (exact, same filters).",
         },
+        "rank_by": {
+            "type": "string",
+            "description": "Rank documents of a feed over ALL matching rows by the number that follows this label in the record text, e.g. 'Views' (wikipedia_mostread, wikipedia_top_views), 'Max elevation' (satnogs_observations), 'Magnitude' or 'Depth (km)' (emsc_quakes). Use it for highest/lowest/most/top-N questions with limit = N; rows lacking the label are skipped. Never take the max/min of a sample.",
+        },
+        "rank_order": {
+            "type": "string",
+            "enum": ["desc", "asc"],
+            "description": "desc (default) = highest first; asc = lowest first.",
+        },
         "sql_query": {
             "type": "string",
             "description": (
@@ -281,11 +294,9 @@ def build_db_query_tool_spec(*, sql_enabled: bool = True) -> dict[str, Any]:
                 "observations. News and event feeds (earthquake, alert and news providers) store "
                 "documents only, so use target='documents' or 'both' for them; observations are empty "
                 "for those providers (e.g. emsc_quakes is documents-only; usgs is a measurement provider). "
-                "To rank, find the max/min or take the top N over such a document feed (Views, Rank or "
-                "Magnitude in wikipedia_mostread, wikipedia_top_views, emsc_quakes), the number is only text "
-                "in content_excerpt: use mode='sql' and sort by the parsed number, e.g. "
-                "substring(content_excerpt, 'Views: (\\d+)')::bigint (::numeric for Magnitude); do not take the "
-                "maximum of a 20-row sample. " + _DATA_SEMANTICS_NOTE
+                "To rank a document feed by a number in its text (Views, Rank, Max elevation, "
+                "Magnitude), use structured mode with rank_by and rank_order; do not take the maximum "
+                "of a sample. " + _DATA_SEMANTICS_NOTE
             ),
             "parameters": {
                 "type": "object",
@@ -1330,7 +1341,9 @@ async def _collect_documents(
 
     With ``aggregation="count"`` also sets ``out["document_count"]`` to the exact number of documents under
     the same filters (the page is capped by ``limit``, so counting it would under-report). Rows stay the
-    citable sample; the key is absent for every other aggregation.
+    citable sample; the key is absent for every other aggregation. With ``args.rank_by`` rows are the top
+    ``limit`` documents ordered over the whole scoped set by the number after that label (same filters) and
+    ``out["ranked_by"]`` records label, order and scope.
     """
     doc_filters = _document_filters(
         args,
@@ -1342,7 +1355,21 @@ async def _collect_documents(
     )
     phrase = phrase_title_match(args.text_query.strip()) if args.text_query else None
     extra = {} if phrase is None else {"phrase_rank": phrase}  # keeps the 3-arg call when unused
-    rows = await _select_structured_documents(session, doc_filters, args.limit, **extra)
+    if args.rank_by:
+        rows = await _select_ranked_documents(
+            session,
+            doc_filters,
+            args.limit,
+            label=args.rank_by,
+            descending=args.rank_order == "desc",
+        )
+        out["ranked_by"] = {
+            "label": args.rank_by,
+            "order": args.rank_order,
+            "over": "all matching documents",
+        }
+    else:
+        rows = await _select_structured_documents(session, doc_filters, args.limit, **extra)
     if args.aggregation == "count":
         out["document_count"] = await _document_total_count(session, doc_filters)
     return rows[: args.limit], len(rows) > args.limit
@@ -1399,8 +1426,10 @@ async def _execute_structured_mode(
     version_pairs: list[tuple[UUID | None, UUID]] = []
     want_obs = args.target in ("observations", "both")
     requested = {p.strip().lower() for p in args.providers or [] if p.strip()}
-    want_docs = args.target in ("documents", "both") or bool(
-        requested - set(MEASUREMENT_PROVIDER_IDS)
+    want_docs = (
+        args.target in ("documents", "both")
+        or bool(requested - set(MEASUREMENT_PROVIDER_IDS))
+        or args.rank_by is not None
     )
 
     # Same fence and window for both collectors (workspace, allowed sources, scopes, date bounds).

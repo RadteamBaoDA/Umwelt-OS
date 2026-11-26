@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.dialects import postgresql
 
 from modules.chat import _db_aggregates, db_query
 from modules.chat._db_attributes import available_series, region_predicate
+from modules.knowledge.documents.public import DocumentReadProjection as Document
+from modules.knowledge.documents.public import DocumentVersionReadProjection as DocumentVersion
 from modules.knowledge.observations.public import ObservationReadProjection as Observation
 
 
@@ -174,3 +179,123 @@ def test_aggregate_float_tails_are_rounded_and_prompt_requires_querying() -> Non
     assert _db_aggregates._round6(414.52715777471234) == 414.527158
     assert _db_aggregates._round6(None) is None
     assert "call the query tool before answering" in _FOLLOWUP_DATA_NOTE
+
+
+def test_rank_by_label_rejects_regex_metacharacters() -> None:
+    """rank_by is a plain label: regex metacharacters are rejected, real labels pass."""
+    with pytest.raises(ValidationError):
+        db_query.QueryCollectedDataArgs(rank_by="Views|.*")
+    assert db_query.QueryCollectedDataArgs(rank_by="Depth (km)").rank_by == "Depth (km)"
+    assert db_query.QueryCollectedDataArgs(rank_by="Max elevation").rank_order == "desc"
+
+
+def test_label_number_pattern_is_bound_and_escaped() -> None:
+    """The label travels as a bound, re.escape'd pattern parameter, never as SQL text."""
+    expr = _db_aggregates._label_number(DocumentVersion.content, "Max elevation")
+    compiled = expr.compile(dialect=postgresql.dialect())
+    assert "substring(" in str(compiled).lower()
+    assert "Max elevation" not in str(compiled)
+    assert (
+        r"(?i)(?:^|[;\n])[ \t]*Max\ elevation:\s*(-?[0-9]+(?:\.[0-9]+)?)"
+        in compiled.params.values()
+    )
+
+
+def test_label_number_pattern_is_linear_on_long_input() -> None:
+    """The extraction regex has no nested quantifiers: a long hostile text matches in linear time."""
+    pattern = r"(?i)(?:^|[;\n])[ \t]*" + re.escape("Views") + r":\s*(-?[0-9]+(?:\.[0-9]+)?)"
+    text = ";" + " " * 50_000 + "Views:" + " " * 50_000 + "x" + "1" * 50_000
+    start = time.perf_counter()
+    re.search(pattern, text)
+    re.search(pattern, "\n" * 50_000 + "; " * 20_000)
+    assert time.perf_counter() - start < 2.0
+
+
+def _rank_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    seen: dict[str, object] = {}
+
+    async def fake_plain(*_a: object, **_k: object) -> list[object]:
+        seen["plain"] = True
+        return []
+
+    async def fake_ranked(_s: object, _f: object, _l: int, **kw: object) -> list[object]:
+        seen["ranked"] = kw
+        return [_doc_row()]
+
+    async def fake_register(*_a: object, **_k: object) -> dict:
+        return {}
+
+    async def fake_attrs(*_a: object, **_k: object) -> dict:
+        return {}
+
+    monkeypatch.setattr(db_query, "_select_structured_documents", fake_plain)
+    monkeypatch.setattr(db_query, "_select_ranked_documents", fake_ranked)
+    monkeypatch.setattr(db_query, "_register_evidence_for_versions", fake_register)
+    monkeypatch.setattr(db_query, "fetch_attributes", fake_attrs)
+    monkeypatch.setattr(db_query, "serialize_documents", lambda *_a: [])
+    return seen
+
+
+async def _run_structured(args: db_query.QueryCollectedDataArgs) -> dict:
+    return json.loads(
+        await db_query._execute_structured_mode(
+            _CountSession(0),  # type: ignore[arg-type]
+            args,
+            workspace_id=uuid4(),
+            allowed_source_ids=[uuid4()],
+            date_from=None,
+            date_to=None,
+            evidence_list=[],
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_rank_by_orders_documents_by_label_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    """rank_by routes to the ranked selector (asc for rank_order=asc) and reports ranked_by."""
+    seen = _rank_fakes(monkeypatch)
+    args = db_query.QueryCollectedDataArgs(
+        target="documents", providers=["satnogs_observations"], rank_by="Max elevation",
+        rank_order="asc", limit=1,
+    )  # fmt: skip
+    out = await _run_structured(args)
+    assert "plain" not in seen
+    assert seen["ranked"] == {"label": "Max elevation", "descending": False}
+    assert out["ranked_by"]["label"] == "Max elevation"
+    assert out["ranked_by"]["order"] == "asc"
+
+
+@pytest.mark.asyncio
+async def test_rank_by_forces_documents_for_observation_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """rank_by with target='observations' still runs the document collector."""
+    seen = _rank_fakes(monkeypatch)
+    await _run_structured(db_query.QueryCollectedDataArgs(target="observations", rank_by="Views"))
+    assert "ranked" in seen
+
+
+@pytest.mark.asyncio
+async def test_ranked_documents_select_keeps_scope_filters_and_binds_label() -> None:
+    """The ranked SELECT applies the caller's filters, requires the label, orders by the parsed number."""
+    session = _CountSession(0)
+    marker = Document.workspace_id == uuid4()
+    await _db_aggregates._select_ranked_documents(
+        session,
+        [marker],
+        3,
+        label="Views",
+        descending=True,  # type: ignore[arg-type]
+    )
+    stmt = session.stmts[0]
+    sql = str(stmt.compile(dialect=postgresql.dialect()))  # type: ignore[attr-defined]
+    assert "workspace_id" in sql and "IS NOT NULL" in sql and "ORDER BY" in sql
+    assert "Views" not in sql
+
+
+def test_tool_spec_documents_rank_by() -> None:
+    """The tool schema offers rank_by/rank_order and no longer teaches the regex SQL recipe."""
+    props = db_query._db_query_parameter_properties()
+    assert "rank_by" in props and "rank_order" in props
+    spec = db_query.build_db_query_tool_spec(sql_enabled=True)
+    assert "substring(content_excerpt" not in json.dumps(spec)

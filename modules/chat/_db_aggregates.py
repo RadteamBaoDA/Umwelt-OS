@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
-from sqlalchemy import and_, desc, func, select, true
+from sqlalchemy import Numeric, and_, cast, desc, func, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from modules.knowledge.documents.public import DocumentReadProjection as Document
@@ -59,6 +60,66 @@ async def _document_total_count(session: AsyncSession, doc_filters: list[Any]) -
     return int((await session.execute(stmt)).scalar_one() or 0)
 
 
+def _document_columns() -> list[Any]:
+    """Labelled document columns shared by the newest-first and ranked selects (one row shape for serialization)."""
+    return [
+        Document.id.label("document_id"),
+        Document.source_id.label("source_id"),
+        Source.provider.label("provider"),
+        Source.name.label("source_name"),
+        Document.title.label("title"),
+        Document.canonical_url.label("url"),
+        Document.published_at.label("published_at"),
+        Document.observed_at.label("observed_at"),
+        DocumentVersion.id.label("document_version_id"),
+        func.left(DocumentVersion.content, 500).label("excerpt"),
+    ]
+
+
+def _label_number(content: Any, label: str) -> Any:
+    """Numeric value of the first ``Label: <number>`` segment of ``content`` (NULL when absent).
+
+    The label is ``re.escape``d and sent as a bound parameter, never inlined in SQL text. The capture
+    group only matches ``-?digits(.digits)?`` so the ``::numeric`` cast cannot fail. The pattern has no
+    nested quantifiers and uses a space/tab class (not a whitespace star) after the separator, so a run of
+    newlines or spaces cannot trigger quadratic backtracking.
+    """
+    pattern = r"(?i)(?:^|[;\n])[ \t]*" + re.escape(label) + r":\s*(-?[0-9]+(?:\.[0-9]+)?)"
+    return cast(func.substring(content, pattern), Numeric)
+
+
+async def _select_ranked_documents(
+    session: AsyncSession, doc_filters: list[Any], limit: int, *, label: str, descending: bool
+) -> list[Any]:
+    """Top ``limit + 1`` documents under ``doc_filters`` ordered by the number after ``label`` in the current content.
+
+    Read-only, one SELECT over the same Document / Source / current-DocumentVersion joins and the caller's
+    workspace, source, scope and window filters as :func:`_select_structured_documents`, so ranking covers
+    the whole scoped set, never a sample. Rows without the label are excluded. Ties break newest-first.
+    The caller trims to ``limit`` and flags truncation from the extra row.
+    """
+    value = _label_number(DocumentVersion.content, label)
+    recency = func.coalesce(Document.observed_at, Document.created_at)
+    stmt = (
+        select(*_document_columns())
+        .join(
+            Source,
+            and_(Source.id == Document.source_id, Source.workspace_id == Document.workspace_id),
+        )
+        .join(
+            DocumentVersion,
+            and_(
+                DocumentVersion.document_id == Document.id,
+                DocumentVersion.version_number == Document.current_version,
+            ),
+        )
+        .where(*doc_filters, value.is_not(None))
+        .order_by(value.desc() if descending else value.asc(), desc(recency), desc(Document.id))
+        .limit(limit + 1)
+    )
+    return list((await session.execute(stmt)).all())
+
+
 async def _select_structured_documents(
     session: AsyncSession, doc_filters: list[Any], limit: int, *, phrase_rank: Any = None
 ) -> list[Any]:
@@ -76,16 +137,7 @@ async def _select_structured_documents(
     in_source_order = [desc(phrase_rank)] if phrase_rank is not None else []
     ranked = (
         select(
-            Document.id.label("document_id"),
-            Document.source_id.label("source_id"),
-            Source.provider.label("provider"),
-            Source.name.label("source_name"),
-            Document.title.label("title"),
-            Document.canonical_url.label("url"),
-            Document.published_at.label("published_at"),
-            Document.observed_at.label("observed_at"),
-            DocumentVersion.id.label("document_version_id"),
-            func.left(DocumentVersion.content, 500).label("excerpt"),
+            *_document_columns(),
             recency.label("recency"),
             func.row_number()
             .over(partition_by=Document.source_id, order_by=[*in_source_order, desc(recency)])

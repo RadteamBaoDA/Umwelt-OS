@@ -720,5 +720,6 @@ def test_grounded_context_says_evidence_is_a_sample_not_a_total() -> None:
     text = retrieval.format_grounded_context(context)
     assert (
         "Retrieved evidence is a top-ranked sample, not a complete set; for counts or totals use "
-        "query_collected_data aggregation." in text
+        "query_collected_data aggregation, and for highest/lowest/most/top-N questions use "
+        "query_collected_data rank_by over the full data before answering." in text
     )
