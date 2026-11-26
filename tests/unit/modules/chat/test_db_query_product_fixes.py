@@ -305,3 +305,42 @@ def test_sql_description_mentions_uuid_columns() -> None:
     """The sql_query description warns that id columns are uuid and shows the safe idioms."""
     desc = db_query._db_query_parameter_properties()["sql_query"]["description"]
     assert "uuid" in desc and "array_agg(document_version_id)" in desc
+
+
+class _PgError(Exception):
+    """Driver error stub carrying asyncpg-style ``sqlstate`` and primary ``message``."""
+
+    def __init__(self, sqlstate: str, message: str) -> None:
+        super().__init__(f"{message}\nDETAIL: secret")
+        self.sqlstate = sqlstate
+        self.message = message
+
+
+def _wrapped(sqlstate: str, message: str) -> Exception:
+    from sqlalchemy.exc import DBAPIError
+
+    return DBAPIError("SELECT 1", None, _PgError(sqlstate, message))
+
+
+def test_fixable_sql_error_reports_postgres_message() -> None:
+    """Allowlisted SQLSTATE returns the primary message and the uuid hint."""
+    out = json.loads(
+        db_query._query_error_result(_wrapped("42883", "function min(uuid) does not exist"))
+    )
+    assert out["error"] == "query_failed: function min(uuid) does not exist"
+    assert "array_agg" in out["hint"]
+
+
+def test_data_exception_stays_opaque() -> None:
+    """22P02 can echo an input value, so it keeps the generic error."""
+    out = json.loads(
+        db_query._query_error_result(_wrapped("22P02", 'invalid input syntax for type uuid: "x"'))
+    )
+    assert out["error"] == "query_execution_failed: DBAPIError"
+
+
+def test_fixable_sql_error_truncates_and_drops_detail() -> None:
+    """Long messages are cut to 200 chars; DETAIL lines never appear."""
+    out = json.loads(db_query._query_error_result(_wrapped("42601", "x" * 500 + "\nDETAIL: v")))
+    assert len(out["error"]) == len("query_failed: ") + 200
+    assert "DETAIL" not in out["error"] and "hint" not in out

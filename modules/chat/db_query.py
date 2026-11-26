@@ -54,6 +54,7 @@ from modules.chat._db_attributes import (
 from modules.chat._db_attributes import (
     hot_cache_snapshots as _hot_cache_snapshots,
 )
+from modules.chat._db_errors import _UUID_HINT, _fixable_sql_error
 from modules.chat._db_scope import (
     SourceScopes,
     document_scope_filter,
@@ -824,10 +825,11 @@ async def _run_query(
 
 
 def _query_error_result(exc: Exception) -> str:
-    """Map a query-time exception to a sanitized tool error JSON (no messages, no SQL, no values).
+    """Map a query-time exception to a sanitized tool error JSON (no SQL, no row values).
 
-    Reader busy/unavailable and guard ``ValueError`` keep their model-facing text; a Postgres statement
-    timeout becomes ``query_timeout``; anything else reports only the exception type.
+    Reader busy/unavailable and guard ``ValueError`` keep their model-facing text; a statement timeout
+    becomes ``query_timeout``; an allowlisted SQLSTATE (:func:`_fixable_sql_error`) returns the database's
+    one-line message (plus a uuid hint); anything else reports only the exception type.
     """
     if isinstance(exc, ChatSqlReaderBusyError):
         return json.dumps({"error": "sql_reader_busy", "rows": []})
@@ -840,6 +842,9 @@ def _query_error_result(exc: Exception) -> str:
         return json.dumps(
             {"error": "query_timeout: narrow the date range or use aggregation", "rows": []}
         )
+    if detail := _fixable_sql_error(exc):
+        hint = {"hint": _UUID_HINT} if "uuid" in detail else {}
+        return json.dumps({"error": f"query_failed: {detail}", "rows": [], **hint})
     return json.dumps({"error": f"query_execution_failed: {type(exc).__name__}", "rows": []})
 
 
