@@ -441,3 +441,10 @@ def test_row_answer_without_citation_fails() -> None:
 def test_count_call_with_invalid_marker_fails() -> None:
     count_call = {"citable": False, "count_only": True}
     assert not citations_ok([count_call], citations=0, invalid_markers=[9])
+
+
+def test_nodata_matches_long_noun_phrase_recorded() -> None:
+    """relative_time_015: 'No OECD composite leading indicator values were recorded ...' is a no-data answer."""
+    answer = "No OECD composite leading indicator values were recorded in the last 3 days."
+    assert NODATA.search(answer)
+    assert NODATA.search("There were 3 values recorded in the last 3 days.") is None

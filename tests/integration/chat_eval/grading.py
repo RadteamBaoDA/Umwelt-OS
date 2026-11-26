@@ -23,7 +23,7 @@ NODATA = re.compile(
     r"\b(?:has|have|had|contains?|shows?) no\b|\bnone (?:are|is|was|were|of)\b|"
     r"don't have|do not have|no .{0,30} (?:data|information)|"
     r"^\W*no\s*[.,]|found no\b|returned no (?:rows|results|matches)|is not (?:in|listed)|"
-    r"has no .{0,30}(?:series|data|rows|records)|\bno .{0,30} (?:was|were) (?:found|collected)|"
+    r"has no .{0,30}(?:series|data|rows|records)|\bno .{0,60} (?:was|were) (?:found|collected|recorded|reported|published)\b|"
     r"không (?:có|tìm thấy|thấy|truy cập|thể|đủ|chứa|ghi nhận|có bản ghi)|không\b.{0,40}\bnào\b|"
     r"chưa (?:có|được|công bố)|không có dữ liệu|trống|rỗng|"
     r"\b0 (?:kết quả|tài liệu|bản ghi)|returned 0\b|\bzero (?:results|documents|rows)",
