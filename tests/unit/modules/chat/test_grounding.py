@@ -332,3 +332,55 @@ def test_bare_domain_skip_is_linear_on_long_word_runs() -> None:
     start = time.perf_counter()
     g.extract_numbers("a1" * 20000 + "!")
     assert time.perf_counter() - start < 1.0
+
+
+def test_bare_doi_is_not_a_number() -> None:
+    """A DOI is an identifier: its '10.52793' prefix is not a data claim; real decimals still count."""
+    assert g.extract_numbers("DOI 10.52793/jscr.2027.8(1)-105 [1]") == []
+    assert [n.raw for n in g.extract_numbers("10.5 mm of rain")] == ["10.5"]
+    assert [n.raw for n in g.extract_numbers("ratio 10.52793")] == ["10.52793"]
+
+
+def test_doi_skip_is_linear_on_long_input() -> None:
+    """The DOI pattern is one fixed prefix plus one negated class: hostile long text stays fast."""
+    import time
+
+    text = "10." + "1" * 200_000 + " " + "10.1234/" * 20_000
+    start = time.perf_counter()
+    g.extract_numbers(text)
+    assert time.perf_counter() - start < 5.0
+
+
+def test_difference_from_question_threshold_is_derived() -> None:
+    """|data - threshold stated in the question| is a derived figure, not unverified."""
+    known = g.build_known(['{"rows":[{"value":159.06171}]}'], [], "cao hon 150 JPY?")
+    report = g.check_grounding(
+        "Dong nay vuot nguong 150 khoang 9,06 JPY [1].", [], known, has_citation=True
+    )
+    assert "9,06" in report.derived and report.count == 0
+
+
+def test_threshold_from_tool_args_is_an_anchor() -> None:
+    """A numeric threshold in the tool-call arguments anchors a difference too."""
+    known = g.build_known(
+        ['{"rows":[{"value":159.06171}]}'],
+        [],
+        "",
+        tool_args=['{"mode":"sql","threshold":150,"limit":5}'],
+    )
+    report = g.check_grounding("Vuot nguong khoang 9,06 JPY [1].", [], known, has_citation=True)
+    assert "9,06" in report.derived
+
+
+def test_limit_is_not_an_anchor() -> None:
+    """The row limit is bookkeeping, never a threshold: 159.06171 - 50 stays unverified."""
+    known = g.build_known(['{"rows":[{"value":159.06171}]}'], [], "", tool_args=['{"limit": 50}'])
+    report = g.check_grounding("Chenh lech 109,06 JPY [1].", [], known, has_citation=True)
+    assert "109,06" in report.unverified and report.derived == ()
+
+
+def test_low_precision_anchor_difference_not_derived() -> None:
+    """The precision gate still applies: a bare '15' (3% tolerance) is not derived from an anchor."""
+    known = g.build_known(['{"rows":[{"value":165}]}'], [], "cao hon 150 JPY?")
+    report = g.check_grounding("Chenh lech 15 JPY [1].", [], known, has_citation=True)
+    assert "15" in report.unverified and report.derived == ()

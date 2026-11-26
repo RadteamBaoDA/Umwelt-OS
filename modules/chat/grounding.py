@@ -33,6 +33,7 @@ MAX_EXAMPLES = 10
 _COUNTED_LISTS = ("observations", "documents", "rows", "observation_aggregates")
 _MAX_KNOWN = 200_000  # bound on remembered values (tool results are already row-capped)
 _MAX_TEXT = 100_000  # bound on one scanned text
+_MAX_ANCHORS = 16  # thresholds from the question / tool args used as |data - anchor| operands
 _MAX_DERIVATION_BASE = 60  # numeric tool values tried pairwise for derived figures (60*59/2 pairs)
 _DERIVED_MAX_REL_TOL = 0.01  # only numbers stated to 1% precision or better may count as derived
 _MAX_ROWS = 200  # cited tool rows remembered for the per-citation check
@@ -83,6 +84,8 @@ _COMMON_SKIPS = [
     re.compile(p, re.IGNORECASE)
     for p in (
         r"(?:https?://|www\.)[^\s<>)\]]+",  # URLs: ids, dates and ports in a link are not claims
+        # DOIs ("10.52793/jscr.2027.8(1)-105"): an identifier. Fixed prefix + one negated class (linear).
+        r"\b10\.\d{4,9}/[^\s<>\]]+",
         # Bare domains with a digit label ("163.com"): the digits name a site, not a data value.
         # The digit check is a bounded lookahead, not "[\w-]*\d[\w-]*": that form backtracks
         # quadratically on long word runs (ReDoS). Labels are capped at the DNS limit of 63.
@@ -286,11 +289,21 @@ class KnownNumbers:
         self._values: list[float] = []
         self._sorted = True
         self._data: list[float] = []  # first numeric tool values, the operands of derived figures
+        # Thresholds stated by the user or the tool call (e.g. 150); operands of |data - anchor| only.
+        self._anchors: list[float] = []
         self._track_rows = track_rows
         # Numbers of each cited tool row, keyed by its marker ("[1]"); bounded by ``_MAX_ROWS``.
         self.rows: dict[str, KnownNumbers] = {}
         # Numbers of earlier assistant answers in the conversation (restated-figure check).
         self.prior = KnownNumbers(track_rows=False) if track_rows else None
+
+    def add_anchor(self, value: float) -> None:
+        """Remember a threshold the user or the tool call stated (e.g. 150); used only as ``|data - anchor|``.
+
+        Non-finite and zero values are ignored; silently bounded by ``_MAX_ANCHORS``. Pure.
+        """
+        if len(self._anchors) < _MAX_ANCHORS and math.isfinite(value) and value:
+            self._anchors.append(abs(value))
 
     def add_value(self, value: float) -> None:
         """Remember one magnitude (sign ignored); silently bounded by ``_MAX_KNOWN``."""
@@ -389,7 +402,10 @@ class KnownNumbers:
     def derivable(self, number: _Number) -> bool:
         """True when a precise ``number`` equals |a-b|, a+b, (a+b)/2 or the % change between two data values.
 
-        Pure, bounded (``_MAX_DERIVATION_BASE`` operands). Low-precision numbers ("14", "1.4") never qualify:
+        Also true for |data - anchor|: one data value minus a threshold the question or tool call stated
+        (``add_anchor``); no sums, means or percentages with anchors.
+
+        Pure, bounded (``_MAX_DERIVATION_BASE`` data operands, ``_MAX_ANCHORS`` anchors). Low-precision numbers ("14", "1.4") never qualify:
         with many operand pairs a loose tolerance would match nearly anything.
         """
         data = self._data
@@ -404,6 +420,8 @@ class KnownNumbers:
                     candidates += [diff / abs(x) * 100 for x in (a, b) if x]
                     if any(lo <= c <= hi for c in candidates):
                         return True
+            if any(lo <= abs(a - t) <= hi for a in data for t in self._anchors):
+                return True
         return False
 
     def __len__(self) -> int:
@@ -482,14 +500,23 @@ def _add_tool_args(known: KnownNumbers, raw: str) -> None:
 
     Parsed with the same id/timestamp key skipping as tool results, through a scratch instance so the
     arguments never become derivation operands of ``known``. Invalid JSON is read as plain text.
+    Numeric JSON leaves other than ``limit`` (a row cap, not a threshold) also become ``known`` anchors
+    (``|data - anchor|``); SQL text and plain-text fallbacks add no anchors.
     """
     scratch = KnownNumbers(track_rows=False)
+    anchors = KnownNumbers(track_rows=False)
     try:
-        scratch.add_json(json.loads(raw[:_MAX_TEXT]))
+        decoded = json.loads(raw[:_MAX_TEXT])
     except ValueError:
         scratch.add_text(raw)
+    else:
+        scratch.add_json(decoded)
+        if isinstance(decoded, dict):
+            anchors.add_json({k: v for k, v in decoded.items() if k != "limit"})
     for value in scratch._values:
         known.add_value(value)
+    for value in anchors._data:
+        known.add_anchor(value)
 
 
 def build_known(
@@ -509,7 +536,9 @@ def build_known(
     they just let ``check_grounding`` tell a retracted old figure from a new unverified one.
 
     ``tool_args`` are the raw JSON arguments of the turn's own query-tool calls: their numbers (bounds,
-    limits, dates) are what the answer restates, so they count as known. ``counts`` are extra known
+    limits, dates) are what the answer restates, so they count as known. Numbers in the user's message
+    and numeric tool arguments (except ``limit``) are also remembered as anchors, so "150 above" can
+    verify a stated difference |data - 150| (see ``KnownNumbers.derivable``). ``counts`` are extra known
     item counts (e.g. evidence totals). Every count K (those plus row-list lengths and
     ``aggregate_total_count`` in the tool results) also makes K-1..K-3 known ("the other 13" of 15).
     """
@@ -541,6 +570,8 @@ def build_known(
         known.add_text(text)
         _add_identifier_digits(known, text)
     known.add_text(user_text)
+    for number in extract_numbers(user_text):
+        known.add_anchor(number.readings[0][0])
     return known
 
 
