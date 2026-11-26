@@ -1444,7 +1444,7 @@ class ModelGateway:
 
         Always returns the OpenAI shape ``{"data": [{"embedding": [...], "index": n}]}``. Cohere models
         (id contains ``cohere``) are sent the native v2 body (``texts``/``input_type``/``embedding_types``)
-        and their ``embeddings.float`` reply is converted to that shape.
+        and their ``embeddings.float`` reply is converted to that shape. OpenAI path adds ``dimensions`` when the mapping requests it (never cohere).
         """
         if mapping is None or "cohere" not in mapping.model.lower():
             return await self._request(
@@ -1453,7 +1453,7 @@ class ModelGateway:
                 policy,
                 "embeddings",
                 "embeddings",
-                {"input": inputs},
+                {"input": inputs, **(mapping.embed_body_extra() if mapping else {})},
                 probe,
                 before_send,
             )

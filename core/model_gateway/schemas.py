@@ -88,12 +88,21 @@ class ModelMapping(BaseModel):
     dimensions: int | None = Field(
         default=None, ge=1, le=4096
     )  # embedding role only; set from the embeddings probe
+    # Embedding role only. When set, every embeddings request (indexing and query-time) sends the OpenAI
+    # ``dimensions`` param so a model whose native size exceeds the pgvector index limit returns this size.
+    requested_dimensions: int | None = Field(default=None, ge=1, le=4096)
     # Chat role only. "off" sends nothing (providers that reject unknown params keep working); otherwise the
     # gateway adds ``reasoning_effort`` to streamed chat requests so request-gated models emit reasoning.
     reasoning_effort: ReasoningEffort = "off"
     # LLM roles only, for providers outside PROVIDER_KINDS_WITHOUT_MAX_TOKENS. None sends no ``max_tokens`` (the
     # provider default applies). The settings save path forces None for hosted kinds; the gateway re-checks.
     max_output_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
+
+    def embed_body_extra(self) -> dict[str, int]:
+        """Extra OpenAI embeddings body keys: ``dimensions`` when requested, else empty (pure)."""
+        if self.requested_dimensions is None:
+            return {}
+        return {"dimensions": self.requested_dimensions}
 
 
 class ModelDefaults(BaseModel):

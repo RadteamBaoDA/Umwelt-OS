@@ -59,7 +59,15 @@ const CAPABILITY_KEYS = {
   reranking: 'capability.reranking',
 } as const;
 
-type Capability = { role: string; capability: string; result: string; expires_at: string; dimensions?: number; detail?: string };
+type Capability = {
+  role: string;
+  capability: string;
+  result: string;
+  expires_at: string;
+  dimensions?: number;
+  requested_dimensions?: number;
+  detail?: string;
+};
 type AISettings = {
   configuration_revision: number;
   providers: ProviderRead[];
@@ -890,14 +898,20 @@ function useAiModelActions(p: ReturnType<typeof useAiDraftPersistence>) {
           capability,
         }),
       }),
-    // A supported embeddings probe records the vector size on the embedding default draft.
+    // A supported embeddings probe records the vector size (and the dimensions it had to request) on the embedding default draft.
     onSuccess: (data, { role, mapping }) => {
       if (data.capability === 'embeddings' && data.result === 'supported' && typeof data.dimensions === 'number')
         setDraft((current) => {
           const from = current ?? query.data; // Ignore a late probe for a model the owner has since replaced.
           const picked = from?.defaults?.[role];
           return from && picked?.model === mapping.model
-            ? { ...from, defaults: { ...from.defaults, [role]: { ...picked, dimensions: data.dimensions } } }
+            ? {
+                ...from,
+                defaults: {
+                  ...from.defaults,
+                  [role]: { ...picked, dimensions: data.dimensions, requested_dimensions: data.requested_dimensions ?? null },
+                },
+              }
             : current;
         });
     },
@@ -979,7 +993,12 @@ function buildAiSettingsView(p: ReturnType<typeof useAiModelActions>, saved: Non
     // The output limit follows the role to another non-hosted provider but is cleared when the new one is a hosted cloud.
     const mapping: Mapping | null =
       withEffort && provider && llmRoles.includes(role) ? carryMaxTokens(withEffort, defaults[role], provider) : withEffort;
-    set({ defaults: { ...defaults, [role]: mapping && role === 'embedding' ? { ...mapping, dimensions: null } : mapping } });
+    set({
+      defaults: {
+        ...defaults,
+        [role]: mapping && role === 'embedding' ? { ...mapping, dimensions: null, requested_dimensions: null } : mapping,
+      },
+    });
     if (role === 'embedding' && mapping && provider) draftProbe.mutate({ role, mapping, capability: 'embeddings', provider });
   };
   /** Sets or clears (null) one LLM role's optional output-token limit on the current draft. */

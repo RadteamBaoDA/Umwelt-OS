@@ -203,3 +203,11 @@ def test_key_env_is_redacted_and_masks_its_keys() -> None:
 
 def test_mask_secrets_covers_e2e_key_prefixed_names() -> None:
     assert mask_secrets("a judge-token b", {"E2E_KEY_JUDGE": "judge-token"}) == "a *** b"
+
+
+def test_hybrid_env_reads_optional_embed_dimensions() -> None:
+    """E2E_REAL_EMBED_DIMENSIONS is optional; digits only."""
+    on = hybrid_env({**EMBED, "E2E_REAL_EMBED_DIMENSIONS": "1536"})
+    assert on is not None and on.embed_dimensions == 1536
+    off = hybrid_env({**EMBED, "E2E_REAL_EMBED_DIMENSIONS": "x"})
+    assert off is not None and off.embed_dimensions is None

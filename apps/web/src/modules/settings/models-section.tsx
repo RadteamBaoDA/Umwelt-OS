@@ -53,6 +53,7 @@ export type Mapping = {
   destination: 'unknown' | 'remote';
   provider_id?: string | null;
   dimensions?: number | null;
+  requested_dimensions?: number | null;
   reasoning_effort?: ReasoningEffort;
   max_output_tokens?: number | null;
 };

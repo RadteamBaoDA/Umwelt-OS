@@ -64,6 +64,8 @@ class HybridEnv:
     chat: Endpoint
     embed: Endpoint
     rerank: Endpoint | None
+    # Optional E2E_REAL_EMBED_DIMENSIONS: request this output size without probing (OpenAI ``dimensions`` param).
+    embed_dimensions: int | None = None
 
     @property
     def rerank_label(self) -> str:
@@ -91,7 +93,13 @@ def hybrid_env(env: Mapping[str, str]) -> HybridEnv | None:
     embed = _endpoint(env, "E2E_REAL_EMBED")
     if chat is None or embed is None:
         return None
-    return HybridEnv(chat=chat, embed=embed, rerank=_endpoint(env, "E2E_REAL_RERANK"))
+    raw_dimensions = env.get("E2E_REAL_EMBED_DIMENSIONS", "").strip()
+    return HybridEnv(
+        chat=chat,
+        embed=embed,
+        rerank=_endpoint(env, "E2E_REAL_RERANK"),
+        embed_dimensions=int(raw_dimensions) if raw_dimensions.isdigit() else None,
+    )
 
 
 class RedactedEnv(dict[str, str]):
@@ -175,8 +183,11 @@ def _key_env(h: HybridEnv) -> RedactedEnv:
     return env
 
 
-async def _probe_embedding_dimensions(client: AsyncClient, h: HybridEnv) -> int:
-    """Probe the embedding endpoint with an unsaved draft and return its vector size (the role needs it).
+async def _probe_embedding_dimensions(client: AsyncClient, h: HybridEnv) -> tuple[int, int | None]:
+    """Probe the embedding endpoint with an unsaved draft; return ``(dimensions, requested_dimensions)``.
+
+    The probe itself re-requests 1536 dims for a model above the pgvector limit; ``requested_dimensions`` is then
+    the size to save with the role (None when the native size fits). ``E2E_REAL_EMBED_DIMENSIONS`` skips the probe.
 
     Raises AssertionError with the probe result only (the gateway detail is masked) when the probe is not supported.
     """
@@ -200,7 +211,8 @@ async def _probe_embedding_dimensions(client: AsyncClient, h: HybridEnv) -> int:
     dimensions = body.get("dimensions")
     if not isinstance(dimensions, int):
         raise AssertionError("embedding probe returned no dimensions")
-    return dimensions
+    requested = body.get("requested_dimensions")
+    return dimensions, requested if isinstance(requested, int) else None
 
 
 def _consent_privacy(destinations: dict[str, str], h: HybridEnv) -> dict[str, Any]:
@@ -241,7 +253,10 @@ async def configure_ai(client: AsyncClient, h: HybridEnv) -> None:
     stored = first.json()
     destinations = {p["id"]: p["destination_id"] for p in stored["providers"]}
     assert all(destinations.values()), "every provider needs a destination"
-    dimensions = await _probe_embedding_dimensions(client, h)
+    if h.embed_dimensions is not None:
+        dimensions, requested = h.embed_dimensions, h.embed_dimensions
+    else:
+        dimensions, requested = await _probe_embedding_dimensions(client, h)
     defaults: dict[str, Any] = {
         "chat": chat_role,
         "embedding": {
@@ -249,6 +264,7 @@ async def configure_ai(client: AsyncClient, h: HybridEnv) -> None:
             "destination": "remote",
             "provider_id": "embed",
             "dimensions": dimensions,
+            "requested_dimensions": requested,
         },
     }
     if h.rerank is not None:

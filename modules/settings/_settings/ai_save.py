@@ -152,7 +152,7 @@ def _validated_role_mapping(role: str, mapping: Any, providers: dict[str, dict[s
     """Validate one role's chosen model mapping against the provider list; return the mapping to store.
 
     The model must come from the provider's discovered list and match the role's model type;
-    dimensions apply only to the embedding role (which requires them), reasoning effort only to chat
+    dimensions (and requested_dimensions, which must equal them) apply only to the embedding role (which requires them), reasoning effort only to chat
     and max output tokens only to LLM roles. Hosted clouds that pick their own limit get a
     client-sent ``max_output_tokens`` discarded (the server is authoritative). Raises 422.
     """
@@ -174,6 +174,12 @@ def _validated_role_mapping(role: str, mapping: Any, providers: dict[str, dict[s
         )
     if mapping.dimensions is not None and role != "embedding":
         raise ValidationFailedError(detail="Dimensions apply only to the embedding role")
+    if mapping.requested_dimensions is not None and (
+        role != "embedding" or mapping.dimensions != mapping.requested_dimensions
+    ):
+        raise ValidationFailedError(
+            detail="Requested dimensions apply only to the embedding role and must equal its dimensions"
+        )
     if mapping.reasoning_effort != "off" and role != "chat":
         raise ValidationFailedError(detail="Reasoning effort applies only to the chat role")
     if mapping.max_output_tokens is not None:

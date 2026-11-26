@@ -241,6 +241,56 @@ async def _run_capability_probe(
     return await client.chat(role, mapping, policy, message, probe=True)
 
 
+# Mirrors modules.search.indexing MAX_VECTOR_DIMENSIONS (pgvector HNSW limit); a module may not import it.
+_MAX_INDEX_DIMENSIONS = 2000
+_REDUCED_DIMENSIONS = 1536  # size requested from models whose native vectors exceed the index limit
+
+
+async def _reprobe_oversized_embedding(
+    client: ModelGateway,
+    role: str,
+    mapping: ModelMapping,
+    policy: RequestPolicy,
+    response: Any,
+) -> tuple[Any, int | None]:
+    """Re-probe an oversized embedding model with ``dimensions=1536``; return ``(response, requested)``.
+
+    A first-probe vector within the index limit is returned unchanged with ``requested=None``. Otherwise one more
+    provider call asks for 1536 dims; if the provider returns exactly that, ``(new_response, 1536)``. A provider
+    that ignores the param raises ``ModelGatewayError`` (mapped to a failed probe) so the owner sees why the model
+    is unusable. Performs provider I/O; gateway/policy exceptions propagate.
+    """
+    first = response["data"][0]["embedding"]
+    if len(first) <= _MAX_INDEX_DIMENSIONS:
+        return response, None
+    reduced = await client.embed(
+        role,
+        mapping.model_copy(update={"requested_dimensions": _REDUCED_DIMENSIONS}),
+        policy,
+        ["Synthetic capability probe."],
+        probe=True,
+    )
+    if _capability_proved("embeddings", reduced) and (
+        len(reduced["data"][0]["embedding"]) == _REDUCED_DIMENSIONS
+    ):
+        return reduced, _REDUCED_DIMENSIONS
+    raise ModelGatewayError(
+        f"Embedding model returns {len(first)} dimensions (index limit {_MAX_INDEX_DIMENSIONS}) "
+        "and the provider ignored the dimensions request"
+    )
+
+
+def _embedding_dimension_fields(response: Any, requested: int | None) -> dict[str, int]:
+    """Probe-result fields for a supported embeddings probe: vector ``dimensions`` plus ``requested_dimensions``.
+
+    ``response`` must already satisfy ``_capability_proved``; ``requested`` is None when no re-probe was needed.
+    """
+    fields = {"dimensions": len(response["data"][0]["embedding"])}
+    if requested is not None:
+        fields["requested_dimensions"] = requested
+    return fields
+
+
 def _resolve_probe_target(
     base_config: Any,
     role: str,
@@ -309,7 +359,8 @@ async def probe_draft(
 ) -> dict[str, object]:
     """Probe an unsaved remote draft with synthetic input and transient authorization.
 
-    A supported ``embeddings`` probe also returns ``dimensions``, the length of the returned vector. The optional
+    A supported ``embeddings`` probe also returns ``dimensions``, the returned vector length; a model above the
+    index limit is re-probed at 1536 and, when honoured, also returns ``requested_dimensions`` to save with the role. The optional
     body ``role`` only labels telemetry; a draft never selects or stores a saved role mapping.
     """
     role = body.role or "chat"
@@ -369,19 +420,21 @@ async def probe_draft(
         kind=kind,
     )
     detail = ""  # real failure reason for the owner; empty when supported
+    requested: int | None = None  # dims the probe had to request
     try:
         response = await _run_capability_probe(client, body.capability, role, mapping, policy)
         result = "supported" if _capability_proved(body.capability, response) else "unsupported"
         if result == "unsupported":
             detail = _NOT_PROVED
+        elif body.capability == "embeddings":
+            response, requested = await _reprobe_oversized_embedding(
+                client, role, mapping, policy, response
+            )
     except PrivacyPolicyDenied as exc:
         raise HTTPException(status_code=403, detail="Probe denied by privacy policy") from exc
     except CapabilityUnsupported as exc:
         detail, result = str(exc), "unsupported"
-    except (
-        ModelGatewayError,
-        ValueError,
-    ) as exc:  # unparseable gateway reply: truthful failure, not a 500
+    except (ModelGatewayError, ValueError) as exc:  # unparseable reply: failed probe, not a 500
         detail, result = str(exc), "failed"
     await recheck_send()
     out: dict[str, object] = {
@@ -395,9 +448,7 @@ async def probe_draft(
         "detail": detail,
     }
     if body.capability == "embeddings" and result == "supported":
-        out["dimensions"] = len(
-            response["data"][0]["embedding"]
-        )  # _capability_proved guarantees this shape
+        out.update(_embedding_dimension_fields(response, requested))
     return out
 
 

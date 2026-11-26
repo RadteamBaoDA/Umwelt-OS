@@ -5494,7 +5494,8 @@ export interface paths {
          * Probe Draft
          * @description Probe an unsaved remote draft with synthetic input and transient authorization.
          *
-         *     A supported ``embeddings`` probe also returns ``dimensions``, the length of the returned vector. The optional
+         *     A supported ``embeddings`` probe also returns ``dimensions``, the returned vector length; a model above the
+         *     index limit is re-probed at 1536 and, when honoured, also returns ``requested_dimensions`` to save with the role. The optional
          *     body ``role`` only labels telemetry; a draft never selects or stores a saved role mapping.
          */
         post: operations["probe_draft_api_v1_settings_models_draft_test_post"];
@@ -13643,6 +13644,8 @@ export interface components {
              * @enum {string}
              */
             reasoning_effort: "off" | "low" | "medium" | "high";
+            /** Requested Dimensions */
+            requested_dimensions?: number | null;
             /** Version */
             version?: string | null;
         };
