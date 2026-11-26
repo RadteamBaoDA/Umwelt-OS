@@ -241,6 +241,8 @@ class DraftProbeRequest(BaseModel):
     role: ModelRole | None = None
     provider_id: ProviderId | None = None
     kind: ProviderKind | None = None
+    # Embeddings only: the vector size the draft probe asks the provider for (verified, not trusted).
+    requested_dimensions: int | None = Field(default=None, ge=1, le=4096)
 
 
 class ConnectionCheck(BaseModel):
