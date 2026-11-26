@@ -1,6 +1,7 @@
 """Draft real-data chat eval questions from a frozen collection snapshot, for owner review.
 
-Usage: ``python -m tests.integration.chat_eval.draft_real <snapshot-dir> [--per-source 3] [--rpm 20]``.
+Usage: ``python -m tests.integration.chat_eval.draft_real <snapshot-dir> [--per-source 3] [--rpm 20]
+[--matrix] [--extra edge_cases.csv]``.
 
 It reads the live collection DB (``EVAL_COLLECT_DSN``) that ``snapshot_meta`` described and drafts
 ``--per-source`` questions for EVERY source with data from that source's own rows, plus cross-source
@@ -8,6 +9,10 @@ It reads the live collection DB (``EVAL_COLLECT_DSN``) that ``snapshot_meta`` de
 (``draft_facts``); other figures are validated against the sampled rows. It writes ``questions.csv``
 (utf-8-sig, every row ``decision=accept``) and ``coverage.json``, and exits non-zero when a source
 with data ends with no accepted question of its own. Nothing is graded here.
+
+``--matrix`` drafts one question per fitting category for every source (``draft_matrix``) and also
+exits non-zero when any planned (source, category) ends with none; ``--extra`` appends validated rows
+from another CSV (ids deduplicated) so ``questions.csv`` is the matrix rows plus the hand-written ones.
 """
 
 from __future__ import annotations
@@ -41,6 +46,14 @@ from tests.integration.chat_eval.draft_facts import (
     fact_reasons,
     load_fact_sheets,
     plan_quota,
+    ranking_reasons,
+)
+from tests.integration.chat_eval.draft_matrix import (
+    MATRIX_EMPTY,
+    MATRIX_MULTI,
+    merge_extra,
+    plan_matrix,
+    split_for,
 )
 from tests.integration.chat_eval.hybrid import mask_secrets
 from tests.integration.chat_eval.judge import load_env_file
@@ -72,9 +85,11 @@ CSV_COLUMNS = (
     "source_scope",
     "min_recall",
     "evidence_preview",
+    "history",
+    "split",
 )
 
-# Base share per category (sums to 140); ``--n`` scales them. Hints go into the prompt verbatim.
+# Category hints go into the prompt verbatim (the number is a legacy base share, unused by the matrix).
 CATEGORIES: dict[str, tuple[int, str]] = {
     "latest_value": (20, "the most recent value of one series; name the series and the time"),
     "range_aggregate": (20, "a min, max, average or count over a time window inside the rows"),
@@ -87,7 +102,16 @@ CATEGORIES: dict[str, tuple[int, str]] = {
         15,
         "filter on one attribute: quake magnitude, air-quality value or a fire detection",
     ),
-    "multi_source": (15, "needs rows from two different sources; list both in source_scope"),
+    "multi_source": (
+        15,
+        "needs rows from two different sources (a comparison or a ranking across both); "
+        "list both in source_scope",
+    ),
+    "ranking": (
+        10,
+        "top-3, highest or lowest of one ranked label named in a 'ranking' line of the fact sheet; "
+        "gold rows are the listed ranked rows (shown in Rows), nums are their ranking values",
+    ),
     "empty": (
         15,
         "no-data answers: a date before the first collection, or a symbol or provider "
@@ -477,7 +501,8 @@ def _cell(value: Any) -> str:
 def to_row(draft: Draft, row_id: str, evidence: str) -> dict[str, str]:
     """The CSV row for an accepted draft; ``decision`` and ``min_recall`` stay blank (pure).
 
-    ``evidence`` is the text of the first gold row, truncated to 300 characters for review.
+    ``evidence`` is the text of the first gold row, truncated to 300 characters for review. ``split`` is
+    the deterministic dev/holdout bucket of ``row_id``; ``history`` is blank (single-turn question).
     """
     return {
         "decision": "",
@@ -494,6 +519,8 @@ def to_row(draft: Draft, row_id: str, evidence: str) -> dict[str, str]:
         "source_scope": ";".join(draft.source_scope),
         "min_recall": "",
         "evidence_preview": evidence[:PREVIEW_CHARS],
+        "history": "",
+        "split": split_for(row_id),
     }
 
 
@@ -646,7 +673,9 @@ def _accept(
     outside it (it then runs unscoped) and a non-empty draft naming one is rejected. A figure is valid when it matches a sampled number
     or an aggregate over the draft's own gold rows. Returns ``(draft, evidence_text)`` pairs, where
     evidence is the first gold row's text. With ``facts``, a ``range_aggregate`` draft's figures are
-    checked against the fact sheet only (SQL-exact), not against sampled numbers.
+    checked against the fact sheet only (SQL-exact), not against sampled numbers. A ``ranking`` draft
+    is also checked against the sheet's ranking rows and values, and its gold keys are split into
+    ``gold_keys`` (documents) and ``gold_obs`` (observations) by the kind of the row they name.
     """
     keys = frozenset(s.key for s in batch)
     batch_numbers = tuple(n for s in batch for n in s.numbers)
@@ -664,6 +693,8 @@ def _accept(
     for draft in drafts:
         resolved, reasons = resolve_gold(draft, table)
         resolved = strip_question_numbers(resolved)
+        if resolved.cat == "ranking":
+            resolved = _split_ranking_gold(resolved, by_key)
         if sources and resolved.empty:
             resolved = replace(
                 resolved, source_scope=tuple(k for k in resolved.source_scope if k in sources)
@@ -677,6 +708,9 @@ def _accept(
             checked, keys, numbers, sources, corpus=corpus, docs_only_sources=docs_only
         )
         reasons += fact_reasons(resolved.cat, resolved.nums, facts)
+        reasons += ranking_reasons(
+            resolved.cat, resolved.gold_keys + resolved.gold_obs, resolved.nums, facts
+        )
         reasons += language_reasons(resolved, gold_rows)
         if reasons:
             notes.append(f"{draft.cat}: dropped {draft.q[:60]!r}: {'; '.join(reasons)}")
@@ -684,6 +718,38 @@ def _accept(
         evidence = gold_rows[0].text if gold_rows else ""
         kept.append((resolved, evidence))
     return kept
+
+
+def _split_ranking_gold(draft: Draft, by_key: Mapping[str, Sample]) -> Draft:
+    """``draft`` with every known gold key moved to the column of its row kind (pure).
+
+    Documents belong in ``gold_keys`` (the harness resolves them to document versions) and
+    observations in ``gold_obs``; the model may put a ranked row in either. Unknown keys stay in
+    ``gold_keys`` so the key check still rejects them.
+    """
+    keys = dict.fromkeys(draft.gold_keys + draft.gold_obs)
+    obs = tuple(k for k in keys if k in by_key and by_key[k].kind == "obs")
+    return replace(draft, gold_keys=tuple(k for k in keys if k not in obs), gold_obs=obs)
+
+
+def rank_samples(sheet: FactSheet, known: Collection[str]) -> list[Sample]:
+    """Samples for the sheet's ranking rows whose key is not in ``known`` (pure).
+
+    The model only sees rows as aliases, so ranked rows missing from the source sample are appended
+    to it; their text carries the ranked label and value, and their numbers are that value.
+    """
+    return [
+        Sample(
+            key=key,
+            source_key=sheet.source_key,
+            day="",
+            kind=sheet.rank_kind,
+            text=body,
+            numbers=extract_numbers(body),
+        )
+        for key, _title, body in sheet.rank_rows
+        if key not in known
+    ]
 
 
 def source_sample(rows: Sequence[Sample], rng: random.Random) -> list[Sample]:
@@ -756,20 +822,28 @@ async def draft_per_source(
     Makes one call, then up to ``RETRIES`` more while slots remain unfilled. Each draft is forced
     to ``source_scope=(skey,)``, must use a still-open slot category, and passes ``_accept`` with
     the fact sheet (aggregate figures SQL-exact). A source that ends with nothing is noted, not raised.
+    A category listed twice in ``slots`` is filled twice. With a ``ranking`` slot the sheet's ranked
+    rows missing from ``samples`` are shown too, so the model can name them.
     """
-    open_cats = [cat for cat, _ in slots]
+    open_slots = list(slots)
+    if any(cat == "ranking" for cat, _ in slots):
+        samples = [*samples, *rank_samples(sheet, {s.key for s in samples})]
     kept: list[tuple[Draft, str]] = []
     for _ in range(RETRIES + 1):
-        if not open_cats:
+        if not open_slots:
             break
-        todo = [slot for slot in slots if slot[0] in open_cats]
+        open_cats = [cat for cat, _ in open_slots]
         drafts = await _ask(
-            complete, build_source_prompt(skey, anchor_text, samples, sheet, todo), notes, skey
+            complete,
+            build_source_prompt(skey, anchor_text, samples, sheet, open_slots),
+            notes,
+            skey,
         )
         drafts = [replace(d, source_scope=(skey,)) for d in drafts if d.cat in open_cats]
         seen = {d.q for d, _ in kept}
         for draft, evidence in _accept(drafts, samples, notes, sources, sheet):
             if draft.cat in open_cats and draft.q not in seen:
+                open_slots.remove(next(x for x in open_slots if x[0] == draft.cat))
                 open_cats.remove(draft.cat)
                 seen.add(draft.q)
                 kept.append((draft, evidence))
@@ -887,17 +961,29 @@ async def draft_all(
     per_source: int,
     multi: int = 15,
     empty: int = 12,
+    *,
+    matrix: bool = False,
+    plan_sink: dict[str, list[tuple[str, str]]] | None = None,
 ) -> tuple[list[dict[str, str]], list[tuple[str, str]]]:
     """Draft the per-source questions for every source with data, then the cross-source sets.
 
     Sources are processed in sorted order with an RNG seeded from the anchor, so one snapshot
-    yields the same samples and slots. Returns ``finalize_rows`` output.
+    yields the same samples and slots. Returns ``finalize_rows`` output. With ``matrix`` the slots
+    are one per fitting category (``plan_matrix``; ``per_source`` is ignored) and ``multi``/``empty``
+    are the matrix sizes the caller passes. When ``plan_sink`` is given it is filled with the slots
+    that were planned, so the caller can report planned slots that ended with no question.
     """
     rng = seeded_rng(anchor.isoformat())
     anchor_text = anchor_local_text(anchor)
     sampled = {k: source_sample(by_source.get(k, []), rng) for k in sorted(stats)}
     filterable, vietnamese = classify_sources(sampled)
-    plan = plan_quota(stats, per_source, filterable=filterable, vi_sources=vietnamese)
+    if matrix:
+        rankable = {k for k, sheet in sheets.items() if sheet.rank_rows}
+        plan = plan_matrix(stats, filterable=filterable, vi_sources=vietnamese, rankable=rankable)
+    else:
+        plan = plan_quota(stats, per_source, filterable=filterable, vi_sources=vietnamese)
+    if plan_sink is not None:
+        plan_sink.update(plan)
     sources = frozenset(plan)
     accepted: list[tuple[Draft, str, str]] = []
     for key, slots in plan.items():
@@ -929,14 +1015,26 @@ def paced(complete: Completer, pacer: StartPacer) -> Completer:
 
 
 async def run(
-    snapdir: Path, per_source: int, rpm: int, dsn: str, env: Mapping[str, str]
+    snapdir: Path,
+    per_source: int,
+    rpm: int,
+    dsn: str,
+    env: Mapping[str, str],
+    *,
+    matrix: bool = False,
+    extra: Path | None = None,
 ) -> tuple[Path, dict[str, object]]:
     """Draft the question set for ``snapdir`` and write ``questions.csv`` and ``coverage.json``.
 
     Reads meta.json (anchor, source stats) and the collection DB (read-only), makes about one model
     call per source (paced to ``rpm`` per minute), and returns the CSV path and the coverage report.
     Model failures become notes, not exceptions; the caller decides the exit code from the report.
+    With ``matrix`` the planned (source, category) slots are drafted and the report adds ``zero_slots``;
+    with ``extra`` the rows of that CSV are validated and appended after the drafted rows (ValueError on
+    bad columns, raised before any model call).
     """
+    if extra is not None:
+        merge_extra([], extra, CSV_COLUMNS)  # fail fast on a bad extra file, before model spend
     meta = json.loads((snapdir / "meta.json").read_text(encoding="utf-8"))
     anchor = datetime.fromisoformat(meta["anchor_utc"])
     stats = {
@@ -955,34 +1053,59 @@ async def run(
         by_source.setdefault(s.source_key, []).append(s)
     notes: list[str] = []
     complete = paced(partial(complete_chat, env=env), StartPacer(rpm))
-    rows, entries = await draft_all(by_source, sheets, stats, anchor, complete, notes, per_source)
+    plan: dict[str, list[tuple[str, str]]] = {}
+    sizes = {"multi": MATRIX_MULTI, "empty": MATRIX_EMPTY} if matrix else {}
+    rows, entries = await draft_all(
+        by_source,
+        sheets,
+        stats,
+        anchor,
+        complete,
+        notes,
+        per_source,
+        **sizes,
+        matrix=matrix,
+        plan_sink=plan,
+    )
+    if extra is not None:
+        rows, extra_notes = merge_extra(rows, extra, CSV_COLUMNS)
+        notes += extra_notes
     for note in notes:
         print(note, file=sys.stderr)
-    report = coverage_report(entries, set(stats))
+    expected = {k: {cat for cat, _ in slots} for k, slots in plan.items()} if matrix else None
+    report = coverage_report(entries, set(stats), expected)
     (snapdir / "coverage.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    print(f"{len(rows)} accepted; zero: {report['zero_accepted']}", file=sys.stderr)
+    print(
+        f"{len(rows)} rows; zero sources: {report['zero_accepted']}; "
+        f"zero slots: {report.get('zero_slots', [])}",
+        file=sys.stderr,
+    )
     return write_questions(snapdir / "questions.csv", rows), report
 
 
 def main(argv: list[str]) -> int:
-    """CLI entry: ``draft_real <snapshot-dir> [--per-source N] [--rpm N]``.
+    """CLI entry: ``draft_real <snapshot-dir> [--per-source N] [--rpm N] [--matrix] [--extra CSV]``.
 
-    Returns 1 when any source with data has no accepted question of its own (see coverage.json),
-    else 0.
+    Returns 1 when any source with data has no accepted question of its own or, with ``--matrix``, when
+    any planned (source, category) has none (see coverage.json), else 0.
     """
     use_utf8_console()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("snapdir", type=Path)
     parser.add_argument("--per-source", type=int, default=3)
     parser.add_argument("--rpm", type=int, default=20)
+    parser.add_argument("--matrix", action="store_true", help="one question per fitting category")
+    parser.add_argument("--extra", type=Path, help="CSV of extra rows to append (ids deduplicated)")
     args = parser.parse_args(argv)
     dsn = os.environ.get("EVAL_COLLECT_DSN", DEFAULT_DSN)
     env = load_env_file(ENV_FILE)
-    out, report = asyncio.run(run(args.snapdir, args.per_source, args.rpm, dsn, env))
+    out, report = asyncio.run(
+        run(args.snapdir, args.per_source, args.rpm, dsn, env, matrix=args.matrix, extra=args.extra)
+    )
     print(out)
-    return 1 if report["zero_accepted"] else 0
+    return 1 if report["zero_accepted"] or report.get("zero_slots") else 0
 
 
 if __name__ == "__main__":

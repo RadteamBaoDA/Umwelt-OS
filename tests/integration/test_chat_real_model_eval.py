@@ -827,6 +827,7 @@ async def _run_all(
                 "id": case.id,
                 "leg": leg,
                 "category": case.cat,
+                "split": case.split,
                 "lang": case.lang,
                 "question": case.q,
             }

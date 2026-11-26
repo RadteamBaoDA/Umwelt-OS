@@ -27,6 +27,7 @@ from tests.integration.test_chat_collected_data_matrix import Matrix
 
 MAX_ANCHOR_AGE = timedelta(days=80)  # db_query's default aggregate window is a rolling 90 days
 _LANGS = frozenset({"en", "vi"})
+_SPLITS = frozenset({"dev", "holdout"})
 
 
 def _split(value: str, sep: str) -> tuple[str, ...]:
@@ -34,8 +35,30 @@ def _split(value: str, sep: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in value.split(sep) if part.strip())
 
 
+def _history(raw: str, rid: str) -> tuple[tuple[str, str], ...]:
+    """Prior turns from a ``history`` cell: a JSON list of ``[user, assistant]`` pairs (pure).
+
+    A blank cell is no history. ValueError names row ``rid`` when the cell is not that shape.
+    """
+    if not raw.strip():
+        return ()
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"row {rid}: history is not valid JSON") from exc
+    if not isinstance(data, list) or not all(
+        isinstance(p, list) and len(p) == 2 and all(isinstance(t, str) for t in p) for p in data
+    ):
+        raise ValueError(f"row {rid}: history must be a JSON list of [user, assistant] pairs")
+    return tuple((p[0], p[1]) for p in data)
+
+
 def _case_from_row(row: dict[str, str]) -> Case:
-    """One accepted CSV row as a ``Case``; ValueError names the row id and the bad cell (pure)."""
+    """One accepted CSV row as a ``Case``; ValueError names the row id and the bad cell (pure).
+
+    The optional ``history`` (JSON pairs) and ``split`` (``dev``/``holdout``) columns may be absent
+    or blank: no history and ``dev``.
+    """
     rid = row.get("id", "").strip() or "<no id>"
     try:
         nums = tuple(float(n) for n in _split(row.get("nums", ""), ";"))
@@ -47,6 +70,9 @@ def _case_from_row(row: dict[str, str]) -> Case:
     lang = row.get("lang", "").strip()
     if lang not in _LANGS:
         raise ValueError(f"row {rid}: lang must be en or vi, got {lang!r}")
+    split = (row.get("split") or "").strip() or "dev"
+    if split not in _SPLITS:
+        raise ValueError(f"row {rid}: split must be dev or holdout, got {split!r}")
     raw_recall = row.get("min_recall", "").strip()
     try:
         min_recall = float(raw_recall) if raw_recall else None
@@ -64,6 +90,8 @@ def _case_from_row(row: dict[str, str]) -> Case:
         source_scope=_split(row.get("source_scope", ""), ";"),
         min_recall=min_recall,
         gold_facts=_split(row.get("gold_facts", ""), "|"),
+        history=_history(row.get("history") or "", rid),
+        split=split,
     )
 
 

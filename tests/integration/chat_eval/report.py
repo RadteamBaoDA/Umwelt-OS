@@ -76,6 +76,19 @@ def baseline_regressions(
     return regressed
 
 
+def by_split(done: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
+    """``fully_passed``/``total`` of the completed entries for ``dev`` and ``holdout`` (pure).
+
+    An entry without a ``split`` key counts as ``dev``. Both keys are always present.
+    """
+    out = {s: {"fully_passed": 0, "total": 0} for s in ("dev", "holdout")}
+    for e in done:
+        slot = out.setdefault(e.get("split") or "dev", {"fully_passed": 0, "total": 0})
+        slot["total"] += 1
+        slot["fully_passed"] += int(passed(e["criteria"]))
+    return out
+
+
 def summarize_leg(
     entries: list[dict[str, Any]], baseline_cases: Sequence[Mapping[str, Any]] | None = None
 ) -> dict[str, Any]:
@@ -84,7 +97,7 @@ def summarize_leg(
     ``baseline_cases`` (the tool baseline, when given) adds ``baseline_regressions``; without it the list is
     empty. Keys: case counts, the percentage criteria, recall and scope/hidden-miss totals (``scope_leaks`` and
     ``hidden_miss`` are counts, ``scope_leak_ids`` and ``hidden_miss_ids`` the ids), local_only guard outcomes,
-    rerank status counts, judge disagreement/uncertain/invalid ids, ``miss_list`` and ``baseline_regressions``.
+    rerank status counts, judge disagreement/uncertain/invalid ids, ``by_split`` (dev/holdout fully_passed and total), ``miss_list`` and ``baseline_regressions``.
     """
     done = [e for e in entries if e.get("status") == "completed"]
     crit = {
@@ -120,6 +133,7 @@ def summarize_leg(
         "mean_model_rounds": round(sum(e["model_rounds"] for e in done) / max(len(done), 1), 2),
         "fully_passed": sum(passed(e["criteria"]) for e in done),
         "by_category": by_cat,
+        "by_split": by_split(done),
         **summarize_recall(done),
         "scope_leak_ids": [e["id"] for e in done if e["criteria"].get("scope_leak")],
         "hidden_miss_ids": [e["id"] for e in done if e["criteria"].get("hidden_miss")],

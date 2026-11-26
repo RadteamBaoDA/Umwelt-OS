@@ -40,6 +40,7 @@ class Case:
     expects_no_tool: bool = (
         False  # true when no query tool is expected (refusals, no-source local data)
     )
+    split: str = "dev"  # "dev" or "holdout": which half of the set the case belongs to
 
 
 HANOI = r"h[aà] n[oộ]i|hanoi"

@@ -9,7 +9,8 @@ not one of those numbers is rejected (``fact_reasons``). Read-only: SELECTs only
 from __future__ import annotations
 
 import math
-from collections.abc import Collection, Mapping, Sequence
+import re
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -19,12 +20,24 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.integration.chat_eval.snapshot_meta import TZ_NAME, source_key
 
-AGGREGATE_CATS = frozenset({"range_aggregate"})  # figures validated against the fact sheet only
+AGGREGATE_CATS = frozenset(
+    {"range_aggregate", "ranking"}
+)  # figures validated against the fact sheet only
 CROSS_CATS = frozenset({"multi_source", "empty"})  # not attributable to one source
 DOC_CATS = ("latest_value", "paraphrase", "cross_lingual", "attribute_filter", "relative_time")
 OBS_CATS = ("latest_value", "range_aggregate", "relative_time", "attribute_filter")
 MAX_SERIES = 25  # series lines per source in a fact sheet
 MAX_DAYS = 31  # newest per-day count lines per source
+MAX_RANK_LABELS = 3  # ranked labels (document labels or observation metrics) per source
+RANK_N = 3  # top-N and bottom-N rows listed per ranked label
+MIN_RANK_ROWS = RANK_N + 2  # a label needs this many rows before a top-N question makes sense
+RANK_CONTENT_CHARS = 4000  # document content scanned for ``Label: number`` segments
+# Copy of the product rank_by label rule (modules/chat/_db_aggregates._label_number): a ``Label: number``
+# segment starts at the content start or after ``;``/newline. The label is a single bounded class run
+# (no nested quantifier) and the gap before it is a space/tab class, so long input stays linear.
+LABEL_NUMBER = re.compile(
+    r"(?:^|[;\n])[ \t]*([A-Za-z][A-Za-z0-9 ()/_.\-]{0,39}):\s*(-?[0-9]+(?:\.[0-9]+)?)"
+)
 INT_TOL = 0.0  # integral figures (counts) must match exactly
 FLOAT_TOL = 1e-3  # a rounded min, max or average may differ by 0.1%
 
@@ -45,12 +58,34 @@ class SeriesFact:
 
 
 @dataclass(frozen=True)
+class RankFact:
+    """Top and bottom rows of one ranked label, exact over the whole source.
+
+    ``top`` and ``bottom`` are ``(gold_key, title, value)`` tuples, best first; they never share the
+    boundary value with the first excluded row, so the set of listed keys is unambiguous.
+    """
+
+    label: str
+    top: tuple[tuple[str, str, float], ...]
+    bottom: tuple[tuple[str, str, float], ...]
+    kind: str = "doc"  # "doc" or "obs": which gold column the ranked rows belong in
+
+
+@dataclass(frozen=True)
 class FactSheet:
-    """The exact facts of one source: prompt ``lines`` and every number they state, ``figures``."""
+    """The exact facts of one source: prompt ``lines`` and every number they state, ``figures``.
+
+    ``rank_keys``/``rank_figures`` are the gold keys and values of the ranking lines; ``rank_rows`` are
+    their ``(key, title, text)`` rows so the drafter can show rows the sample may not contain.
+    """
 
     source_key: str
     lines: tuple[str, ...]
     figures: tuple[float, ...]
+    rank_keys: frozenset[str] = frozenset()
+    rank_figures: tuple[float, ...] = ()
+    rank_rows: tuple[tuple[str, str, str], ...] = ()
+    rank_kind: str = "doc"
 
     def render(self) -> str:
         """The fact sheet as prompt text, one fact per line (pure)."""
@@ -77,6 +112,107 @@ def _series_lines(series: Sequence[SeriesFact]) -> tuple[list[str], list[float]]
     return lines, figures
 
 
+def _rank_lines(
+    skey: str, rankings: Sequence[RankFact]
+) -> tuple[list[str], list[float], list[tuple[str, str, str]]]:
+    """``ranking`` fact lines, their figures and ``(key, title, text)`` rows for ``rankings`` (pure)."""
+    lines: list[str] = []
+    figures: list[float] = []
+    rows: dict[str, tuple[str, str, str]] = {}
+    for fact in rankings:
+        for direction, entries in (("highest", fact.top), ("lowest", fact.bottom)):
+            lines.append(
+                f"ranking {fact.label} {direction} {len(entries)}: "
+                + "; ".join(f"{title} = {value:g}" for _, title, value in entries)
+            )
+            for _, _, value in entries:
+                figures.append(value)
+            for key, title, value in entries:
+                rows.setdefault(key, (key, title, f"[{skey}] {title} :: {fact.label}: {value:g}"))
+    return lines, figures, list(rows.values())
+
+
+def _rank_fact(label: str, items: Sequence[tuple[str, str, float]], kind: str) -> RankFact | None:
+    """The top/bottom ``RANK_N`` of ``items`` or None when the label cannot be ranked unambiguously (pure).
+
+    Needs ``MIN_RANK_ROWS`` distinct keys; the value just past each cut must differ from the last listed
+    one, so a tie cannot make two different row sets equally correct. Ties inside the cut order by key.
+    """
+    by_key = {key: (key, title, value) for key, title, value in items}
+    if len(by_key) < MIN_RANK_ROWS:
+        return None
+    desc = sorted(by_key.values(), key=lambda x: (-x[2], x[0]))
+    asc = sorted(by_key.values(), key=lambda x: (x[2], x[0]))
+    if desc[RANK_N - 1][2] == desc[RANK_N][2] or asc[RANK_N - 1][2] == asc[RANK_N][2]:
+        return None
+    return RankFact(label, tuple(desc[:RANK_N]), tuple(asc[:RANK_N]), kind)
+
+
+def _top_facts(groups: Mapping[str, list[tuple[str, str, float]]], kind: str) -> list[RankFact]:
+    """Rank facts of the ``MAX_RANK_LABELS`` best-populated labels in ``groups`` (pure)."""
+    facts = [(len(items), label, _rank_fact(label, items, kind)) for label, items in groups.items()]
+    ranked = sorted((f for f in facts if f[2] is not None), key=lambda f: (-f[0], f[1]))
+    return [f[2] for f in ranked[:MAX_RANK_LABELS] if f[2] is not None]
+
+
+def rank_documents(rows: Iterable[tuple[str, str, str]]) -> list[RankFact]:
+    """Top/bottom rows per ``Label: number`` label over ``(key, title, content)`` documents (pure).
+
+    Uses ``LABEL_NUMBER`` on the first ``RANK_CONTENT_CHARS`` of each content and keeps the first
+    occurrence of a label per document, like the product ``rank_by`` (labels match case-insensitively).
+    """
+    groups: dict[str, list[tuple[str, str, float]]] = {}
+    names: dict[str, str] = {}
+    for key, title, content in rows:
+        seen: set[str] = set()
+        for match in LABEL_NUMBER.finditer(content[:RANK_CONTENT_CHARS]):
+            label = match.group(1).strip()
+            folded = label.casefold()
+            if folded in seen:
+                continue
+            seen.add(folded)
+            names.setdefault(folded, label)
+            groups.setdefault(folded, []).append((key, title, float(match.group(2))))
+    return _top_facts({names[f]: items for f, items in groups.items()}, "doc")
+
+
+def rank_observations(rows: Iterable[tuple[str, str, str, float]]) -> list[RankFact]:
+    """Top/bottom observations per metric over ``(key, metric, title, value)`` current rows (pure)."""
+    groups: dict[str, list[tuple[str, str, float]]] = {}
+    for key, metric, title, value in rows:
+        groups.setdefault(metric, []).append((key, title, value))
+    return _top_facts(groups, "obs")
+
+
+def ranking_reasons(
+    cat: str, gold: Sequence[str], nums: Sequence[float], sheet: FactSheet | None
+) -> list[str]:
+    """Why a ``ranking`` draft is not grounded in the fact sheet; empty when fine or not a ranking (pure).
+
+    A ranking needs at least one gold key and one figure; every gold key must be a ranked row of the
+    sheet (``rank_keys``) and every figure one of its ranking values (``rank_figures``).
+    """
+    if cat != "ranking" or sheet is None:
+        return []
+    reasons: list[str] = []
+    if not gold:
+        reasons.append("ranking draft has no gold rows")
+    reasons += [
+        f"ranking gold key not in the fact sheet ranking: {k}"
+        for k in gold
+        if k not in sheet.rank_keys
+    ]
+    if not nums:
+        reasons.append("ranking draft states no ranking figure")
+    for value in nums:
+        tol = INT_TOL if float(value).is_integer() else FLOAT_TOL
+        if not math.isfinite(value) or not any(
+            abs(value - f) <= tol * abs(f) for f in sheet.rank_figures
+        ):
+            reasons.append(f"ranking figure {value:g} not in the fact sheet ranking")
+    return reasons
+
+
 def build_fact_sheet(
     skey: str,
     *,
@@ -85,13 +221,15 @@ def build_fact_sheet(
     series: Sequence[SeriesFact],
     days: Mapping[str, int],
     edges: Sequence[tuple[str, datetime, str]],
+    rankings: Sequence[RankFact] = (),
 ) -> FactSheet:
     """Assemble a source's fact sheet from SQL results (pure).
 
     ``days`` maps ``YYYY-MM-DD`` (snapshot timezone) to an observation count, or a document count for a
     source without observations; month counts are summed from it,
     and only the ``MAX_DAYS`` newest days are listed. ``edges`` are ``(label, time, title)`` for the
-    newest and oldest document. Every number written into a line is also in ``figures``.
+    newest and oldest document. ``rankings`` add one ``ranking`` line per label and direction. Every number
+    written into a line is also in ``figures``.
     """
     lines = [f"counts: documents={documents}, observations={observations}"]
     figures: list[float] = [documents, observations, documents + observations]
@@ -108,7 +246,16 @@ def build_fact_sheet(
         lines.append(f"day {day}: {days[day]} {unit}")
         figures.append(days[day])
     lines += [f"{label}: {_local(at)} :: {title}" for label, at, title in edges]
-    return FactSheet(skey, tuple(lines), tuple(float(f) for f in figures))
+    rank_lines, rank_figures, rank_rows = _rank_lines(skey, rankings)
+    return FactSheet(
+        skey,
+        tuple(lines + rank_lines),
+        tuple(float(f) for f in figures + rank_figures),
+        frozenset(key for key, _, _ in rank_rows),
+        tuple(rank_figures),
+        tuple(rank_rows),
+        rankings[0].kind if rankings else "doc",
+    )
 
 
 def fact_reasons(cat: str, nums: Sequence[float], sheet: FactSheet | None) -> list[str]:
@@ -183,13 +330,17 @@ def plan_quota(
 
 
 def coverage_report(
-    entries: Sequence[tuple[str, str]], required: Collection[str]
+    entries: Sequence[tuple[str, str]],
+    required: Collection[str],
+    expected: Mapping[str, Collection[str]] | None = None,
 ) -> dict[str, object]:
     """Accepted questions per source and category, and the ``required`` sources with none (pure).
 
     ``entries`` are ``(source_key, category)`` per accepted question, one per source it uses. A
     source counts as uncovered when it has no entry outside ``CROSS_CATS``: cross-source questions
-    must not hide a source whose own questions all failed validation.
+    must not hide a source whose own questions all failed validation. With ``expected`` (source key to the
+    categories planned for it, matrix mode) the report also lists ``zero_slots``: ``<source>/<category>``
+    pairs planned but with no accepted question.
     """
     per_source: dict[str, dict[str, int]] = {}
     for skey, cat in entries:
@@ -198,13 +349,21 @@ def coverage_report(
     zero = sorted(
         k for k in required if not any(c not in CROSS_CATS for c in per_source.get(k, {}))
     )
-    return {
+    report: dict[str, object] = {
         "sources": {
             k: {"accepted": sum(v.values()), "by_category": v}
             for k, v in sorted(per_source.items())
         },
         "zero_accepted": zero,
     }
+    if expected is not None:
+        report["zero_slots"] = sorted(
+            f"{k}/{cat}"
+            for k, cats in expected.items()
+            for cat in set(cats)
+            if per_source.get(k, {}).get(cat, 0) == 0
+        )
+    return report
 
 
 # Every observation point counts, not only ``is_current``: the chat counts the whole series history
@@ -246,6 +405,24 @@ SELECT provider, name, day, sum(n) AS n FROM (
 ) t GROUP BY provider, name, day
 """
 
+# Rank inputs: the full current document content (bounded in Python by ``RANK_CONTENT_CHARS``) and every
+# current observation with a value. Read-only.
+_RANK_DOCS_SQL = """
+SELECT s.provider, s.name, d.external_id, d.title, left(v.content, 4000) AS content
+FROM documents d
+JOIN document_versions v ON v.document_id = d.id AND v.version_number = d.current_version
+JOIN sources s ON s.id = d.source_id
+WHERE s.local_only IS FALSE AND d.external_id IS NOT NULL
+"""
+
+_RANK_OBS_SQL = """
+SELECT s.provider, s.name, o.external_id, o.metric,
+       coalesce(o.symbol, o.region, to_char(o.observed_at AT TIME ZONE :tz, 'YYYY-MM-DD HH24:MI')) AS title,
+       o.value
+FROM observations o JOIN sources s ON s.id = o.source_id
+WHERE s.local_only IS FALSE AND o.is_current AND o.value IS NOT NULL AND o.external_id IS NOT NULL
+"""
+
 _EDGES_SQL = """
 SELECT provider, name, title, observed_at, rn_new, rn_old FROM (
   SELECT s.provider, s.name, d.title, v.observed_at,
@@ -259,6 +436,17 @@ SELECT provider, name, title, observed_at, rn_new, rn_old FROM (
 """
 
 
+def _source_rankings(
+    docs: Sequence[tuple[str, str, str]], obs: Sequence[tuple[str, str, str, float]]
+) -> list[RankFact]:
+    """Rank facts of one source: its observations when it has any, else its document labels (pure).
+
+    Observation sources mirror their observations as documents, so ranking the documents too would
+    double the facts; observation ranking is the exact one.
+    """
+    return rank_observations(obs) if obs else rank_documents(docs)
+
+
 async def load_fact_sheets(
     engine: AsyncEngine, stats: Mapping[str, Mapping[str, int]]
 ) -> dict[str, FactSheet]:
@@ -266,10 +454,14 @@ async def load_fact_sheets(
 
     Aggregates run over the full current data, never a sample. Read-only I/O; connection or SQL
     errors propagate. Day and month buckets use the snapshot timezone (``Asia/Ho_Chi_Minh``).
+    Each sheet also carries top-3/bottom-3 ranking facts per ``Label: number`` document label (or per
+    observation metric) over the whole source, read from the full current content / current observations.
     """
     series: dict[str, list[SeriesFact]] = {}
     days: dict[str, dict[str, int]] = {}
     edges: dict[str, list[tuple[str, datetime, str]]] = {}
+    rank_docs: dict[str, list[tuple[str, str, str]]] = {}
+    rank_obs: dict[str, list[tuple[str, str, str, float]]] = {}
     async with engine.connect() as conn:
         for r in (await conn.execute(text(_SERIES_SQL))).all():
             series.setdefault(source_key(r.provider, r.name), []).append(
@@ -292,6 +484,16 @@ async def load_fact_sheets(
             edges.setdefault(source_key(r.provider, r.name), []).append(
                 (label, r.observed_at, r.title or "")
             )
+        for r in (await conn.execute(text(_RANK_DOCS_SQL))).all():
+            key = source_key(r.provider, r.name)
+            rank_docs.setdefault(key, []).append(
+                (f"{key}/{r.external_id}", r.title or "", r.content)
+            )
+        for r in (await conn.execute(text(_RANK_OBS_SQL), {"tz": TZ_NAME})).all():
+            key = source_key(r.provider, r.name)
+            rank_obs.setdefault(key, []).append(
+                (f"{key}/{r.external_id}", r.metric, r.title or "", float(r.value))
+            )
     return {
         key: build_fact_sheet(
             key,
@@ -300,6 +502,7 @@ async def load_fact_sheets(
             series=series.get(key, []),
             days=days.get(key, {}),
             edges=sorted(edges.get(key, []), reverse=True),
+            rankings=_source_rankings(rank_docs.get(key, []), rank_obs.get(key, [])),
         )
         for key, st in stats.items()
     }
