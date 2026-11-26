@@ -120,6 +120,142 @@ describe('AI settings models', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('draft-test'))).toBe(false);
   });
 
+  it('offers vector sizes from the probe and verifies a reduced pick', async () => {
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (String(url).includes('draft-test')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        return json(
+          body.requested_dimensions === 256
+            ? { role: 'embedding', capability: 'embeddings', result: 'supported', dimensions: 256, requested_dimensions: 256 }
+            : {
+                role: 'embedding',
+                capability: 'embeddings',
+                result: 'supported',
+                dimensions: 3072,
+                native_dimensions: 3072,
+                dimension_options: [256, 3072],
+              },
+        );
+      }
+      if (String(url).endsWith('/api/v1/settings/ai') && init?.method === 'PUT') return json({ ...read, configuration_revision: 2 });
+      if (String(url).endsWith('/api/v1/search/reindex')) return json({ status: 'queued' });
+      return json({ ...read, defaults: { embedding: { ...mapping, model: 'nomic', provider_id: 'ol', dimensions: 3072 } } });
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <NextIntlClientProvider locale="en-US" messages={messages['en-us']}>
+        <QueryClientProvider client={client}>
+          <AISettingsWorkspace />
+        </QueryClientProvider>
+      </NextIntlClientProvider>,
+    );
+    await screen.findByRole('table', { name: 'Models' });
+    await userEvent.click(screen.getByRole('button', { name: 'Check sizes' }));
+    await userEvent.click(await screen.findByRole('combobox', { name: 'Vector size' }));
+    await userEvent.click(screen.getByRole('option', { name: '256' }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Save AI settings' }) as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Save and re-index' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true));
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT');
+    const embedding = JSON.parse(String(put?.[1].body)).defaults.embedding;
+    expect(embedding.dimensions).toBe(256);
+    expect(embedding.requested_dimensions).toBe(256);
+  });
+
+  it('shows a fixed size and no size picker when the model cannot reduce', async () => {
+    fetchMock.mockImplementation((url: string) =>
+      json(
+        String(url).includes('draft-test')
+          ? {
+              role: 'embedding',
+              capability: 'embeddings',
+              result: 'supported',
+              dimensions: 1024,
+              native_dimensions: 1024,
+              dimension_options: [1024],
+            }
+          : { ...read, defaults: {} },
+      ),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <NextIntlClientProvider locale="en-US" messages={messages['en-us']}>
+        <QueryClientProvider client={client}>
+          <AISettingsWorkspace />
+        </QueryClientProvider>
+      </NextIntlClientProvider>,
+    );
+    await screen.findByRole('table', { name: 'Models' });
+    await userEvent.click(screen.getByRole('combobox', { name: 'Embedding model' }));
+    await userEvent.click(screen.getByRole('option', { name: 'Ollama · nomic' }));
+    expect(await screen.findByText('This model returns a fixed size of 1024 dimensions.')).toBeTruthy();
+    expect(screen.queryByRole('combobox', { name: 'Vector size' })).toBeNull();
+  });
+
+  it('asks to confirm re-indexing when the embedding size changes, then saves and starts a re-index', async () => {
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (String(url).includes('draft-test')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        return json(
+          body.requested_dimensions === 256
+            ? { role: 'embedding', capability: 'embeddings', result: 'supported', dimensions: 256, requested_dimensions: 256 }
+            : {
+                role: 'embedding',
+                capability: 'embeddings',
+                result: 'supported',
+                dimensions: 768,
+                native_dimensions: 768,
+                dimension_options: [256, 768],
+              },
+        );
+      }
+      if (String(url).endsWith('/api/v1/search/reindex')) return json({ status: 'queued' });
+      if (String(url).endsWith('/api/v1/settings/ai') && init?.method === 'PUT') return json({ ...read, configuration_revision: 2 });
+      return json({ ...read, defaults: { embedding: { ...mapping, model: 'nomic', provider_id: 'ol', dimensions: 768 } } });
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <NextIntlClientProvider locale="en-US" messages={messages['en-us']}>
+        <QueryClientProvider client={client}>
+          <AISettingsWorkspace />
+        </QueryClientProvider>
+      </NextIntlClientProvider>,
+    );
+    await screen.findByRole('table', { name: 'Models' });
+    await userEvent.click(screen.getByRole('button', { name: 'Check sizes' }));
+    await userEvent.click(await screen.findByRole('combobox', { name: 'Vector size' }));
+    await userEvent.click(screen.getByRole('option', { name: '256' }));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Save AI settings' }) as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    expect(await screen.findByRole('alertdialog', { name: 'Re-index all content?' })).toBeTruthy();
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+    await userEvent.click(screen.getByRole('button', { name: 'Save and re-index' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/api/v1/search/reindex'))).toBe(true));
+    const reindex = fetchMock.mock.calls.find(([url]) => String(url).endsWith('/api/v1/search/reindex'));
+    expect(reindex?.[1].method).toBe('POST');
+  });
+
+  it('saves without a re-index confirmation when only non-embedding settings change', async () => {
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/api/v1/settings/ai') && init?.method === 'PUT') return json({ ...read, configuration_revision: 2 });
+      return json({ ...read, defaults: { embedding: { ...mapping, model: 'nomic', provider_id: 'ol', dimensions: 768 } } });
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <NextIntlClientProvider locale="en-US" messages={messages['en-us']}>
+        <QueryClientProvider client={client}>
+          <AISettingsWorkspace />
+        </QueryClientProvider>
+      </NextIntlClientProvider>,
+    );
+    await screen.findByRole('table', { name: 'Models' });
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Allow remote embeddings' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Save AI settings' }));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
   it('auto-fills only empty chat/brief defaults (and vision when flagged) for a new Chat model', () => {
     const base = { ...provider, kind: 'ollama' as const };
     const prev = [{ ...base, models: [] }];

@@ -121,7 +121,6 @@
   "effort.high": "Cao",
   "briefModel": "Mô hình bản tin",
   "selectModel": "Chọn mô hình",
-  "dimensionsChangedWarning": "Đổi số chiều cần lập chỉ mục lại dữ liệu đồ thị và tìm kiếm.",
   "cap.passed": "Đạt",
   "cap.failed": "Không đạt",
   "cap.unsupported": "Không hỗ trợ",
@@ -300,5 +299,16 @@
   "visionModel": "Mô hình thị giác",
   "noneOption": "Không có",
   "embedding.checking": "Đang kiểm tra mô hình embedding…",
-  "embedding.probeFailed": "Không thể kiểm tra mô hình embedding này. Hãy chọn lại hoặc kiểm tra kết nối nhà cung cấp; chưa thể lưu cho đến khi kiểm tra đạt."
+  "embedding.probeFailed": "Không thể kiểm tra mô hình embedding này. Hãy chọn lại hoặc kiểm tra kết nối nhà cung cấp; chưa thể lưu cho đến khi kiểm tra đạt.",
+  "embedding.dimensions": "Số chiều vector",
+  "embedding.dimensionsNative": "{dimensions} (gốc)",
+  "embedding.dimensionsFixed": "Mô hình này trả về kích thước cố định {dimensions} chiều.",
+  "embedding.dimensionsHelp": "Kích thước nhỏ tốn ít dung lượng và tìm nhanh hơn; kích thước lớn có thể khớp chính xác hơn.",
+  "embedding.dimensionsRejected": "Nhà cung cấp bỏ qua kích thước đã yêu cầu. Hãy chọn kích thước khác.",
+  "embedding.dimensionsRecheck": "Kiểm tra kích thước",
+  "reindex.title": "Lập chỉ mục lại toàn bộ nội dung?",
+  "reindex.body": "Đổi mô hình embedding hoặc số chiều vector làm các vector hiện có không còn tương thích. Mọi tài liệu sẽ được embedding lại bằng {model} ({dimensions} chiều). Nội dung có thể lập chỉ mục sẽ được gửi lại tới nhà cung cấp và việc này có thể mất một lúc.",
+  "reindex.serving": "Trong lúc chờ chỉ mục mới, tìm kiếm vẫn dùng chỉ mục hiện tại.",
+  "reindex.confirm": "Lưu và lập chỉ mục lại",
+  "reindex.cancel": "Hủy"
 }
