@@ -231,7 +231,8 @@ def _db_query_base_properties() -> dict[str, Any]:
             "type": "string",
             "description": (
                 "Read-only SELECT query when mode='sql'. Must query ONLY `scoped_observations` "
-                "and/or `scoped_documents` (no semicolons, comments, or DDL/DML). The SQL session TimeZone is the owner's timezone, so date_trunc and date literals use local days."
+                "and/or `scoped_documents` (no semicolons, comments, or DDL/DML). The SQL session TimeZone is the owner's timezone, so date_trunc and date literals use local days. "
+                "Columns id, source_id and document_version_id are uuid (no min/max/LIKE on them); filter a feed with provider = '<id>' and get a row's version with (array_agg(document_version_id))[1]."
             ),
         },
         "limit": {

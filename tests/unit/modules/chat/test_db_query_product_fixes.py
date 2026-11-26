@@ -299,3 +299,9 @@ def test_tool_spec_documents_rank_by() -> None:
     assert "rank_by" in props and "rank_order" in props
     spec = db_query.build_db_query_tool_spec(sql_enabled=True)
     assert "substring(content_excerpt" not in json.dumps(spec)
+
+
+def test_sql_description_mentions_uuid_columns() -> None:
+    """The sql_query description warns that id columns are uuid and shows the safe idioms."""
+    desc = db_query._db_query_parameter_properties()["sql_query"]["description"]
+    assert "uuid" in desc and "array_agg(document_version_id)" in desc
