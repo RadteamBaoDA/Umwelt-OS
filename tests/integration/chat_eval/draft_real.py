@@ -297,6 +297,20 @@ _OBS_ASK = re.compile(r"observations?|series|quan trắc", re.IGNORECASE)
 _SNAKE_TOKEN = re.compile(r"\b[a-z]+_[a-z0-9_]+\b")
 
 
+def _without_source_names(q: str, keys: Collection[str]) -> str:
+    """``q`` with the given source keys and their "<label> observation(s)" item noun removed (pure).
+
+    A source such as ``satnogs_observations`` names its own items "observations"; that word must not
+    count as asking for an observation series.
+    """
+    for key in keys:
+        first = re.escape(key.split("_")[0])
+        q = re.sub(rf"\b{first}\W+observations?\b", " ", q, flags=re.IGNORECASE)
+        q = re.sub(re.escape(key), " ", q, flags=re.IGNORECASE)
+        q = re.sub(re.escape(key.replace("_", " ")), " ", q, flags=re.IGNORECASE)
+    return q
+
+
 def _question_reasons(
     draft: Draft, sources: Collection[str], corpus: str | None, docs_only: Collection[str]
 ) -> list[str]:
@@ -308,7 +322,8 @@ def _question_reasons(
     reasons: list[str] = []
     if HIDDEN_SAMPLE.search(draft.q):
         reasons.append("question refers to the drafting sample, which the chat user cannot see")
-    if set(draft.source_scope) & set(docs_only) and _OBS_ASK.search(draft.q):
+    scoped_docs = set(draft.source_scope) & set(docs_only)
+    if scoped_docs and _OBS_ASK.search(_without_source_names(draft.q, scoped_docs)):
         reasons.append("asks for observations of a documents-only source")
     if corpus is not None:
         unknown = sorted(
@@ -395,7 +410,10 @@ def _draft_from_item(item: Mapping[str, Any], cat: str) -> Draft:
         gold_keys=_strings(item.get("gold_keys")),
         gold_obs=_strings(item.get("gold_obs")),
         gold_facts=_strings(item.get("gold_facts")),
-        nums=tuple(_float(n) for n in nums) if isinstance(nums, list) else (),
+        # null / "" / "n/a" / NaN are "no figure", not a gold number; the texts carry the answer.
+        nums=tuple(f for f in map(_float, nums) if math.isfinite(f))
+        if isinstance(nums, list)
+        else (),
         texts=_strings(item.get("texts")),
         empty=item.get("empty") is True,
         source_scope=_strings(item.get("source_scope")),
@@ -700,7 +718,8 @@ def _accept(
                 resolved, source_scope=tuple(k for k in resolved.source_scope if k in sources)
             )
         gold_rows = [by_key[k] for k in resolved.gold_keys + resolved.gold_obs if k in by_key]
-        numbers = (*batch_numbers, *aggregate_figures(gold_rows))
+        # Day/month counts and totals of the fact sheet are valid figures in every category.
+        numbers = (*batch_numbers, *aggregate_figures(gold_rows), *(facts.figures if facts else ()))
         checked = (
             replace(resolved, nums=()) if facts and resolved.cat in AGGREGATE_CATS else resolved
         )

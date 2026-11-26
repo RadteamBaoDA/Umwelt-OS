@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import io
-import math
 import sys
 from pathlib import Path
 
@@ -227,9 +226,7 @@ def test_parse_drafts_keeps_non_numeric_figures_for_the_validator() -> None:
     # "n/a" and null must not crash the batch; the validator rejects them with a reason.
     raw = '[{"q": "Q?", "lang": "en", "gold_obs": ["R1"], "nums": ["n/a", null, "21.5"]}]'
     (draft,) = parse_drafts(raw, "latest_value")
-    assert draft.nums[2] == 21.5
-    assert math.isnan(draft.nums[0]) and math.isnan(draft.nums[1])
-    assert any("not a finite number" in r for r in reject_reasons(draft, KEYS, NUMBERS))
+    assert draft.nums == (21.5,)  # unparseable figures are dropped, never validated as NaN
 
 
 def test_aliases_resolve_to_real_keys_and_unknown_alias_is_reported() -> None:
@@ -403,3 +400,74 @@ def test_internal_snake_label_is_rejected_but_sampled_metric_kept() -> None:
     assert any(
         "internal label" in r for r in reject_reasons(artefact, KEYS, NUMBERS, corpus=corpus)
     )
+
+
+def test_nan_and_blank_figures_are_dropped_at_parse_time() -> None:
+    raw = (
+        '[{"q": "Q?", "lang": "en", "gold_obs": ["R1"], "nums": ["n/a", null, "", "21.5", "NaN"]}]'
+    )
+    (draft,) = parse_drafts(raw, "latest_value")
+    assert draft.nums == (21.5,)
+    assert reject_reasons(_draft(nums=draft.nums), KEYS, NUMBERS) == []
+
+
+def test_all_nan_figures_leave_a_text_answer_valid() -> None:
+    raw = '[{"q": "Q?", "lang": "en", "gold_obs": ["R1"], "nums": [null], "texts": ["Title"]}]'
+    (draft,) = parse_drafts(raw, "latest_value")
+    assert draft.nums == () and draft.texts == ("Title",)
+
+
+def test_count_matching_fact_sheet_is_accepted_in_any_category() -> None:
+    from tests.integration.chat_eval.draft_facts import FactSheet
+    from tests.integration.chat_eval.draft_real import _accept
+
+    sheet = FactSheet(
+        "binance", ("day 2026-11-24: 100 documents",), (100.0, 250.0), frozenset(), (), (), "doc"
+    )
+    sample = Sample(
+        key="binance/BTCUSDT-7",
+        source_key="binance",
+        day="2026-11-24",
+        kind="obs",
+        text="BTCUSDT 67500",
+        numbers=(67500.0,),
+    )
+    draft = _draft(
+        cat="relative_time",
+        gold_obs=("R1",),
+        nums=(100.0,),
+        gold_facts=("100 documents yesterday",),
+    )
+    notes: list[str] = []
+    assert _accept([draft], [sample], notes, frozenset({"binance"}), sheet)
+    assert not _accept([draft], [sample], notes, frozenset({"binance"}), None)
+
+
+def test_source_name_words_do_not_trigger_documents_only_rule() -> None:
+    draft = _draft(
+        q="Which SatNOGS observation has the highest max elevation in the satnogs_observations feed?",
+        source_scope=("satnogs_observations",),
+    )
+    docs_only = {"satnogs_observations"}
+    assert reject_reasons(draft, KEYS, NUMBERS, docs_only_sources=docs_only) == []
+    series = _draft(
+        q="Show the observation series of satnogs_observations",
+        source_scope=("satnogs_observations",),
+    )
+    assert any(
+        "documents-only" in r
+        for r in reject_reasons(series, KEYS, NUMBERS, docs_only_sources=docs_only)
+    )
+
+
+def test_main_exits_nonzero_when_zero_slots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tests.integration.chat_eval import draft_real
+
+    async def fake_run(*_a: object, **_k: object) -> tuple[Path, dict[str, object]]:
+        return tmp_path / "q.csv", {"zero_accepted": [], "zero_slots": ["a/ranking"]}
+
+    monkeypatch.setattr(draft_real, "run", fake_run)
+    monkeypatch.setattr(draft_real, "load_env_file", lambda _p: {})
+    assert draft_real.main([str(tmp_path), "--matrix"]) == 1
