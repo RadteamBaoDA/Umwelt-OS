@@ -299,11 +299,18 @@ def gateway(
     before_send: Callable[[], Awaitable[None]],
     *,
     scope: Scope,
+    mapping: ModelMapping | None = None,
 ) -> ModelGateway:
-    """Construct the model gateway bound to one scope, config revision, identity and fresh send check."""
-    config = ai_settings.derive_for_role(
-        config, "embedding"
-    )  # embedding is this module's only role
+    """Construct the model gateway bound to one scope, config revision, identity and fresh send check.
+
+    The endpoint and key are those of the current embedding role's provider, or of ``mapping``'s provider
+    when given (a previous generation built through another provider).
+    """
+    config = (
+        ai_settings.derive_for_role(config, "embedding")  # embedding is this module's only role
+        if mapping is None
+        else ai_settings.derive_for_mapping(config, mapping)
+    )
     return ModelGateway(
         redis,
         config.gateway_base_url,
@@ -346,6 +353,36 @@ async def configured_embedding(
         configuration_revision=config.configuration_revision,
     )
     return config, config.defaults.resolve("embedding"), policy
+
+
+def previous_generation_authority(
+    generation: IndexGeneration, config: AIExecutionConfig, policy: RequestPolicy
+) -> tuple[AIExecutionConfig, ModelMapping, RequestPolicy]:
+    """Rebuild the send authority a previous (non-current) generation was built with.
+
+    Pure. Returns ``(config, mapping, policy)`` where the mapping is the generation's frozen model, version,
+    provider, size and ``dimensions`` request, the config points at that provider's endpoint and key, and the
+    policy permits only that provider's destination while keeping the CURRENT privacy fields (consent flag,
+    embedding destinations, local-only). Callers must still pass the result through ``may_send``, so a revoked
+    consent or removed provider denies the send. Raises ``ValueError`` for a legacy generation with no
+    recorded provider or size.
+    """
+    if generation.provider_id is None or generation.dimensions is None:
+        raise ValueError("Previous generation has no recorded embedding provider")
+    mapping = ModelMapping(
+        model=generation.model_id,
+        version=generation.model_version,
+        provider_id=generation.provider_id,
+        dimensions=generation.dimensions,
+        requested_dimensions=generation.requested_dimensions,
+        destination="remote",
+    )
+    old_config = ai_settings.derive_for_mapping(config, mapping)
+    destination = old_config.endpoint_destination_id
+    old_policy = policy.model_copy(
+        update={"permitted_destinations": frozenset({destination} if destination else set())}
+    )
+    return old_config, mapping, old_policy
 
 
 @dataclass(frozen=True)

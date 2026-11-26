@@ -69,6 +69,11 @@ class IndexGeneration(Base):
     gateway_identity: Mapped[str | None] = mapped_column(String(64))
     response_model_id: Mapped[str | None] = mapped_column(String(200))
     dimensions: Mapped[int | None] = mapped_column(Integer)
+    # Provider and ``dimensions`` request that built this generation (NULL on legacy rows). They let the
+    # previous active generation keep serving queries while a new one builds, by embedding the query
+    # through the same provider/model/size so the vectors stay comparable.
+    provider_id: Mapped[str | None] = mapped_column(String(64))
+    requested_dimensions: Mapped[int | None] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="queued")
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(

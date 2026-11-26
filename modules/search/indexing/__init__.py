@@ -47,6 +47,7 @@ from modules.search.indexing._common import (
     embedding_values,
     gateway,
     logger,
+    previous_generation_authority,
     vector_expression,
     vector_tier,
 )
@@ -125,6 +126,7 @@ __all__ = [
     "embedding_values",
     "gateway",
     "configured_embedding",
+    "previous_generation_authority",
     "EmbeddingAuthority",
     "capture_authority",
     "eligible_chunks",
