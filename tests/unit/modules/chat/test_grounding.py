@@ -384,3 +384,39 @@ def test_low_precision_anchor_difference_not_derived() -> None:
     known = g.build_known(['{"rows":[{"value":165}]}'], [], "cao hon 150 JPY?")
     report = g.check_grounding("Chenh lech 15 JPY [1].", [], known, has_citation=True)
     assert "15" in report.unverified and report.derived == ()
+
+
+def test_tool_arg_date_parts_are_known() -> None:
+    known = g.build_known(
+        [], [], "", tool_args=['{"date_from":"2026-11-24","date_to":"2026-11-25"}']
+    )
+    report = g.check_grounding(
+        "None on 11-24 [1]. Nothing for Nov 24 or 25.", [], known, has_citation=True
+    )
+    assert report.unverified == ()
+
+
+def test_anchor_difference_uses_evidence_values() -> None:
+    known = g.build_known([], ["coingecko bitcoin USD 59691"], "Was BTC above 60000 USD?")
+    ok = g.check_grounding(
+        "59,691 USD [1], about 309 USD below 60,000.", [], known, has_citation=True
+    )
+    assert ok.unverified == () and "309" in ok.derived
+    bad = g.check_grounding("59,691 USD [1], about 412 USD below.", [], known, has_citation=True)
+    assert "412" in bad.unverified
+
+
+def test_mean_and_sum_of_returned_rows_are_derived() -> None:
+    vals = [1.33, 1.33, 0.67, 1.0, 2.33, 0.33, 0.0, 0.33]
+    result = json.dumps({"observations": [{"value": v} for v in vals]})
+    known = g.build_known([result], [], "")
+    ok = g.check_grounding("Khoang 0,92 (0,915) [1]. Tong la 7,32.", [], known, has_citation=True)
+    assert ok.unverified == ()
+    bad = g.check_grounding("Khoang 0,95 [1].", [], known, has_citation=True)
+    assert "0,95" in bad.unverified
+
+
+def test_long_digit_identifier_is_not_a_claim() -> None:
+    known = g.build_known([], [], "")
+    report = g.check_grounding("ma 100261124205004625 [1]", [], known, has_citation=True)
+    assert report.unverified == ()

@@ -36,6 +36,7 @@ _MAX_TEXT = 100_000  # bound on one scanned text
 _MAX_ANCHORS = 16  # thresholds from the question / tool args used as |data - anchor| operands
 _MAX_DERIVATION_BASE = 60  # numeric tool values tried pairwise for derived figures (60*59/2 pairs)
 _DERIVED_MAX_REL_TOL = 0.01  # only numbers stated to 1% precision or better may count as derived
+_MAX_AGGREGATES = 32  # whole-list sums/means of returned row values kept as derived figures
 _MAX_ROWS = 200  # cited tool rows remembered for the per-citation check
 _ROW_CITE = re.compile(r"\[\d+\]")
 # A sentence (or the one before it) that retracts an earlier answer. Misses fail safe: no cue = unverified.
@@ -268,6 +269,9 @@ def extract_numbers(text: str, *, prose: bool = True) -> list[_Number]:
             value = int(body)
             if value <= 10 or (1900 <= value <= 2100 and len(body) == 4):
                 continue
+        # A bare 16+ digit run is an identifier (beyond float integer precision), not a data claim.
+        if suffix is None and re.fullmatch(r"\d{16,}", body):
+            continue
         readings = _readings(body, suffix)
         if readings:
             found.append(_Number(m.group(0).strip(), readings))
@@ -291,6 +295,9 @@ class KnownNumbers:
         self._data: list[float] = []  # first numeric tool values, the operands of derived figures
         # Thresholds stated by the user or the tool call (e.g. 150); operands of |data - anchor| only.
         self._anchors: list[float] = []
+        self._aggregates: list[
+            float
+        ] = []  # sum and mean of each returned row list's "value" column
         self._track_rows = track_rows
         # Numbers of each cited tool row, keyed by its marker ("[1]"); bounded by ``_MAX_ROWS``.
         self.rows: dict[str, KnownNumbers] = {}
@@ -353,6 +360,9 @@ class KnownNumbers:
             for key in _COUNTED_LISTS:
                 if isinstance(node.get(key), list):
                     self.add_value(float(len(node[key])))
+            for key in ("observations", "rows"):
+                if isinstance(node.get(key), list):
+                    self._add_aggregates(node[key])
             for key, child in node.items():
                 if not _is_skipped_key(key):
                     self.add_json(child, depth=depth + 1)
@@ -388,6 +398,31 @@ class KnownNumbers:
             return False
         return any(row.contains(number) for key, row in self.rows.items() if key not in cited)
 
+    def _add_aggregates(self, rows: list[Any]) -> None:
+        """Remember the sum and mean of the finite numeric ``value`` of each dict row (>= 2 values).
+
+        Pure apart from appending to ``_aggregates``, bounded by ``_MAX_AGGREGATES``.
+        """
+        vals = [
+            float(r["value"])
+            for r in rows
+            if isinstance(r, Mapping)
+            and isinstance(r.get("value"), int | float)
+            and not isinstance(r.get("value"), bool)
+            and math.isfinite(r["value"])
+        ]
+        # ponytail: whole-list sum/mean only; subset aggregates stay unverified
+        if len(vals) >= 2 and len(self._aggregates) + 2 <= _MAX_AGGREGATES:
+            self._aggregates += [sum(vals), sum(vals) / len(vals)]
+
+    def _near(self, target: float, tol: float) -> bool:
+        """True when a known magnitude (data, text or evidence) lies within ``tol`` of ``target``."""
+        if not self._sorted:
+            self._values.sort()
+            self._sorted = True
+        i = bisect.bisect_left(self._values, target - tol * 1.0001)
+        return i < len(self._values) and self._values[i] <= target + tol * 1.0001
+
     def contains(self, number: _Number) -> bool:
         """True when any reading of ``number`` lies within its tolerance of a known magnitude."""
         if not self._sorted:
@@ -402,8 +437,9 @@ class KnownNumbers:
     def derivable(self, number: _Number) -> bool:
         """True when a precise ``number`` equals |a-b|, a+b, (a+b)/2 or the % change between two data values.
 
-        Also true for |data - anchor|: one data value minus a threshold the question or tool call stated
-        (``add_anchor``); no sums, means or percentages with anchors.
+        Also true for |known - anchor| or known + anchor: any known value (tool JSON or evidence text)
+        against a threshold the question or tool call stated (``add_anchor``); no sums, means or
+        percentages with anchors. And true for the sum or mean of a whole returned row list (``_aggregates``).
 
         Pure, bounded (``_MAX_DERIVATION_BASE`` data operands, ``_MAX_ANCHORS`` anchors). Low-precision numbers ("14", "1.4") never qualify:
         with many operand pairs a loose tolerance would match nearly anything.
@@ -413,6 +449,8 @@ class KnownNumbers:
             if value == 0 or tol / value > _DERIVED_MAX_REL_TOL:
                 continue
             lo, hi = value - tol * 1.0001, value + tol * 1.0001
+            if any(lo <= g <= hi for g in self._aggregates):
+                return True
             for i, a in enumerate(data):
                 for b in data[i + 1 :]:
                     diff = abs(a - b)
@@ -420,7 +458,7 @@ class KnownNumbers:
                     candidates += [diff / abs(x) * 100 for x in (a, b) if x]
                     if any(lo <= c <= hi for c in candidates):
                         return True
-            if any(lo <= abs(a - t) <= hi for a in data for t in self._anchors):
+            if any(self._near(t + value, tol) or self._near(t - value, tol) for t in self._anchors):
                 return True
         return False
 
@@ -501,7 +539,8 @@ def _add_tool_args(known: KnownNumbers, raw: str) -> None:
     Parsed with the same id/timestamp key skipping as tool results, through a scratch instance so the
     arguments never become derivation operands of ``known``. Invalid JSON is read as plain text.
     Numeric JSON leaves other than ``limit`` (a row cap, not a threshold) also become ``known`` anchors
-    (``|data - anchor|``); SQL text and plain-text fallbacks add no anchors.
+    (``|data - anchor|``); SQL text and plain-text fallbacks add no anchors. ISO dates in the arguments add
+    their year, month and day as known values (not anchors), as ``build_known`` does for results.
     """
     scratch = KnownNumbers(track_rows=False)
     anchors = KnownNumbers(track_rows=False)
@@ -513,6 +552,9 @@ def _add_tool_args(known: KnownNumbers, raw: str) -> None:
         scratch.add_json(decoded)
         if isinstance(decoded, dict):
             anchors.add_json({k: v for k, v in decoded.items() if k != "limit"})
+    for part in _ISO_DATE_RE.finditer(raw[:_MAX_TEXT]):
+        for value in part.groups():
+            known.add_value(float(value))
     for value in scratch._values:
         known.add_value(value)
     for value in anchors._data:
