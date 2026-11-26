@@ -47,6 +47,7 @@ from tests.integration.chat_eval.draft_facts import (
     load_fact_sheets,
     plan_quota,
     ranking_reasons,
+    superlative_reasons,
 )
 from tests.integration.chat_eval.draft_matrix import (
     MATRIX_EMPTY,
@@ -692,8 +693,10 @@ def _accept(
     or an aggregate over the draft's own gold rows. Returns ``(draft, evidence_text)`` pairs, where
     evidence is the first gold row's text. With ``facts``, a ``range_aggregate`` draft's figures are
     checked against the fact sheet only (SQL-exact), not against sampled numbers. A ``ranking`` draft
-    is also checked against the sheet's ranking rows and values, and its gold keys are split into
-    ``gold_keys`` (documents) and ``gold_obs`` (observations) by the kind of the row they name.
+    is also checked against the sheet's ranking rows and values. In every category the gold keys are
+    split into ``gold_keys`` (documents, also of documents-only sources) and ``gold_obs`` (observations) by
+    the kind of the row they name, and a superlative question must be backed by the sheet
+    (``superlative_reasons``).
     """
     keys = frozenset(s.key for s in batch)
     batch_numbers = tuple(n for s in batch for n in s.numbers)
@@ -711,8 +714,7 @@ def _accept(
     for draft in drafts:
         resolved, reasons = resolve_gold(draft, table)
         resolved = strip_question_numbers(resolved)
-        if resolved.cat == "ranking":
-            resolved = _split_ranking_gold(resolved, by_key)
+        resolved = _split_ranking_gold(resolved, by_key)
         if sources and resolved.empty:
             resolved = replace(
                 resolved, source_scope=tuple(k for k in resolved.source_scope if k in sources)
@@ -730,6 +732,14 @@ def _accept(
         reasons += ranking_reasons(
             resolved.cat, resolved.gold_keys + resolved.gold_obs, resolved.nums, facts
         )
+        if not resolved.empty:  # an empty draft claims absence, not a superlative figure or row
+            reasons += superlative_reasons(
+                resolved.q,
+                resolved.gold_keys + resolved.gold_obs,
+                resolved.gold_keys,
+                resolved.nums,
+                facts,
+            )
         reasons += language_reasons(resolved, gold_rows)
         if reasons:
             notes.append(f"{draft.cat}: dropped {draft.q[:60]!r}: {'; '.join(reasons)}")
@@ -740,11 +750,12 @@ def _accept(
 
 
 def _split_ranking_gold(draft: Draft, by_key: Mapping[str, Sample]) -> Draft:
-    """``draft`` with every known gold key moved to the column of its row kind (pure).
+    """``draft`` with every known gold key moved to the column of its row kind, in any category (pure).
 
     Documents belong in ``gold_keys`` (the harness resolves them to document versions) and
-    observations in ``gold_obs``; the model may put a ranked row in either. Unknown keys stay in
-    ``gold_keys`` so the key check still rejects them.
+    observations in ``gold_obs``; the model may put a row in either column, including a document of a
+    documents-only source in ``gold_obs``. Unknown keys stay in ``gold_keys`` so the key check still
+    rejects them. The name is kept from the ranking-only version of this rule.
     """
     keys = dict.fromkeys(draft.gold_keys + draft.gold_obs)
     obs = tuple(k for k in keys if k in by_key and by_key[k].kind == "obs")

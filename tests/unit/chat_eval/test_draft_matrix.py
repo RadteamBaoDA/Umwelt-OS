@@ -85,7 +85,7 @@ def test_ranking_gold_validator_requires_sheet_rows_and_values() -> None:
 def test_rank_ties_at_the_cut_make_a_label_unrankable() -> None:
     tied = [(f"s/{i}", "t", f"Score: {v}") for i, v in enumerate([9, 8, 7, 7, 1])]
     assert rank_documents(tied) == []
-    obs = [(f"s/{i}", "temp", f"city{i}", v) for i, v in enumerate([9.0, 8.0, 7.0, 6.0, 1.0])]
+    obs = [(f"s/{i}", "temp", "C", f"city{i}", v) for i, v in enumerate([9.0, 8.0, 7.0, 6.0, 1.0])]
     (fact,) = rank_observations(obs)
     assert [k for k, _, _ in fact.top] == ["s/0", "s/1", "s/2"] and fact.kind == "obs"
     assert [k for k, _, _ in fact.bottom] == ["s/4", "s/3", "s/2"]
@@ -107,7 +107,7 @@ def test_label_regex_is_linear_on_long_input() -> None:
 
 def test_accept_moves_ranking_gold_by_row_kind_and_checks_the_sheet() -> None:
     rankings = rank_observations(
-        (f"s/{i}", "temp", f"city{i}", v) for i, v in enumerate([9.0, 8.0, 7.0, 6.0, 1.0])
+        (f"s/{i}", "temp", "C", f"city{i}", v) for i, v in enumerate([9.0, 8.0, 7.0, 6.0, 1.0])
     )
     sheet = build_fact_sheet(
         "s", documents=0, observations=5, series=[], days={}, edges=[], rankings=rankings

@@ -80,11 +80,17 @@ def _label_number(content: Any, label: str) -> Any:
     """Numeric value of the first ``Label: <number>`` segment of ``content`` (NULL when absent).
 
     The label is ``re.escape``d and sent as a bound parameter, never inlined in SQL text. The capture
-    group only matches ``-?digits(.digits)?`` so the ``::numeric`` cast cannot fail. The pattern has no
-    nested quantifiers and uses a space/tab class (not a whitespace star) after the separator, so a run of
-    newlines or spaces cannot trigger quadratic backtracking.
+    group only matches ``-?digits(.digits)?`` so the ``::numeric`` cast cannot fail. The value must not be
+    followed by identifier characters (``arXiv:2611.31228v1`` is an identifier, not the value 2611.31228),
+    so the trailing lookahead rejects a letter, digit, underscore, or a dot followed by a letter or digit.
+    The pattern has no nested quantifiers and uses a space/tab class (not a whitespace star) after the
+    separator, so a run of newlines or spaces cannot trigger quadratic backtracking.
     """
-    pattern = r"(?i)(?:^|[;\n])[ \t]*" + re.escape(label) + r":\s*(-?[0-9]+(?:\.[0-9]+)?)"
+    pattern = (
+        r"(?i)(?:^|[;\n])[ \t]*"
+        + re.escape(label)
+        + r":\s*(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_]|\.[A-Za-z0-9])"
+    )
     return cast(func.substring(content, pattern), Numeric)
 
 

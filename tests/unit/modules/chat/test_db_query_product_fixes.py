@@ -197,7 +197,7 @@ def test_label_number_pattern_is_bound_and_escaped() -> None:
     assert "Max elevation" not in str(compiled)
     assert (
         r"(?i)(?:^|[;\n])[ \t]*Max\ elevation:\s*(-?[0-9]+(?:\.[0-9]+)?)"
-        in compiled.params.values()
+        r"(?![A-Za-z0-9_]|\.[A-Za-z0-9])" in compiled.params.values()
     )
 
 
@@ -344,3 +344,15 @@ def test_fixable_sql_error_truncates_and_drops_detail() -> None:
     out = json.loads(db_query._query_error_result(_wrapped("42601", "x" * 500 + "\nDETAIL: v")))
     assert len(out["error"]) == len("query_failed: ") + 200
     assert "DETAIL" not in out["error"] and "hint" not in out
+
+
+def test_label_number_does_not_read_identifiers_as_values() -> None:
+    """An identifier such as ``arXiv:2611.31228v1`` is not the value 2611.31228 (trailing id chars)."""
+    expr = _db_aggregates._label_number(DocumentVersion.content, "arXiv")
+    pattern = next(
+        v for v in expr.compile(dialect=postgresql.dialect()).params.values() if isinstance(v, str)
+    )
+    assert re.search(pattern, "arXiv:2611.31228v1") is None
+    assert re.search(pattern, "arXiv:2611.31228.5") is None
+    assert re.search(pattern, "arXiv: 12.5 km") is not None  # a real value still matches
+    assert re.search(pattern, "arXiv:12.5 km").group(1) == "12.5"  # type: ignore[union-attr]

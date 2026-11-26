@@ -35,8 +35,21 @@ RANK_CONTENT_CHARS = 4000  # document content scanned for ``Label: number`` segm
 # Copy of the product rank_by label rule (modules/chat/_db_aggregates._label_number): a ``Label: number``
 # segment starts at the content start or after ``;``/newline. The label is a single bounded class run
 # (no nested quantifier) and the gap before it is a space/tab class, so long input stays linear.
+# The value must not run on into identifier characters (``2611.31228v1``, ``1.2.3``): the trailing
+# lookahead rejects a letter/digit/underscore or a dot followed by a letter/digit, and it is a constant
+# check, so it adds no backtracking.
 LABEL_NUMBER = re.compile(
     r"(?:^|[;\n])[ \t]*([A-Za-z][A-Za-z0-9 ()/_.\-]{0,39}):\s*(-?[0-9]+(?:\.[0-9]+)?)"
+    r"(?![A-Za-z0-9_]|\.[A-Za-z0-9])"
+)
+# Labels whose values are identifiers, never measurements: ``arXiv:2611.31228``, ``CVE: 7.5``.
+ID_LABELS = frozenset({"arxiv", "cve", "doi", "id", "isbn", "issn", "norad", "pmid", "rfc"})
+# Superlative wording (English and Vietnamese). A question with one claims a row or figure is the
+# extreme of its set, so every claimed key or figure must be a fact-sheet line (``superlative_reasons``).
+SUPERLATIVE = re.compile(
+    r"\b(?:latest|newest|most recent|earliest|oldest|highest|lowest|top|first|only)\b"
+    r"|mới nhất|gần nhất|cao nhất|thấp nhất|duy nhất|đầu tiên",
+    re.IGNORECASE,
 )
 INT_TOL = 0.0  # integral figures (counts) must match exactly
 FLOAT_TOL = 1e-3  # a rounded min, max or average may differ by 0.1%
@@ -86,6 +99,9 @@ class FactSheet:
     rank_figures: tuple[float, ...] = ()
     rank_rows: tuple[tuple[str, str, str], ...] = ()
     rank_kind: str = "doc"
+    line_keys: frozenset[str] = (
+        frozenset()
+    )  # gold keys named by a line: newest/oldest and ranked rows
 
     def render(self) -> str:
         """The fact sheet as prompt text, one fact per line (pure)."""
@@ -168,7 +184,7 @@ def rank_documents(rows: Iterable[tuple[str, str, str]]) -> list[RankFact]:
         for match in LABEL_NUMBER.finditer(content[:RANK_CONTENT_CHARS]):
             label = match.group(1).strip()
             folded = label.casefold()
-            if folded in seen:
+            if folded in seen or folded in ID_LABELS:
                 continue
             seen.add(folded)
             names.setdefault(folded, label)
@@ -176,11 +192,16 @@ def rank_documents(rows: Iterable[tuple[str, str, str]]) -> list[RankFact]:
     return _top_facts({names[f]: items for f, items in groups.items()}, "doc")
 
 
-def rank_observations(rows: Iterable[tuple[str, str, str, float]]) -> list[RankFact]:
-    """Top/bottom observations per metric over ``(key, metric, title, value)`` current rows (pure)."""
+def rank_observations(rows: Iterable[tuple[str, str, str, str, float]]) -> list[RankFact]:
+    """Top/bottom observations per metric and unit over ``(key, metric, unit, title, value)`` rows (pure).
+
+    Metric and unit together form the ranked label, so an index in points (VN30) and a stock in
+    thousand VND (MWG) under the same ``close`` metric are never ranked against each other.
+    """
     groups: dict[str, list[tuple[str, str, float]]] = {}
-    for key, metric, title, value in rows:
-        groups.setdefault(metric, []).append((key, title, value))
+    for key, metric, unit, title, value in rows:
+        label = f"{metric} ({unit})" if unit else metric
+        groups.setdefault(label, []).append((key, title, value))
     return _top_facts(groups, "obs")
 
 
@@ -220,7 +241,7 @@ def build_fact_sheet(
     observations: int,
     series: Sequence[SeriesFact],
     days: Mapping[str, int],
-    edges: Sequence[tuple[str, datetime, str]],
+    edges: Sequence[tuple[str, datetime, str, str]],
     rankings: Sequence[RankFact] = (),
 ) -> FactSheet:
     """Assemble a source's fact sheet from SQL results (pure).
@@ -228,8 +249,9 @@ def build_fact_sheet(
     ``days`` maps ``YYYY-MM-DD`` (snapshot timezone) to an observation count, or a document count for a
     source without observations; month counts are summed from it,
     and only the ``MAX_DAYS`` newest days are listed. ``edges`` are ``(label, time, title)`` for the
-    newest and oldest document. ``rankings`` add one ``ranking`` line per label and direction. Every number
-    written into a line is also in ``figures``.
+    newest and oldest document, as ``(label, time, title, gold_key)``; each gold key is listed in
+    ``line_keys`` so a superlative draft can be checked against it. ``rankings`` add one ``ranking``
+    line per label and direction. Every number written into a line is also in ``figures``.
     """
     lines = [f"counts: documents={documents}, observations={observations}"]
     figures: list[float] = [documents, observations, documents + observations]
@@ -245,17 +267,56 @@ def build_fact_sheet(
     for day in sorted(days, reverse=True)[:MAX_DAYS]:
         lines.append(f"day {day}: {days[day]} {unit}")
         figures.append(days[day])
-    lines += [f"{label}: {_local(at)} :: {title}" for label, at, title in edges]
+    lines += [f"{label}: {_local(at)} :: {title} [{key}]" for label, at, title, key in edges]
     rank_lines, rank_figures, rank_rows = _rank_lines(skey, rankings)
+    rank_keys = frozenset(key for key, _, _ in rank_rows)
     return FactSheet(
         skey,
         tuple(lines + rank_lines),
         tuple(float(f) for f in figures + rank_figures),
-        frozenset(key for key, _, _ in rank_rows),
+        rank_keys,
         tuple(rank_figures),
         tuple(rank_rows),
         rankings[0].kind if rankings else "doc",
+        frozenset(key for _, _, _, key in edges) | rank_keys,
     )
+
+
+def superlative_reasons(
+    question: str,
+    gold: Sequence[str],
+    docs: Sequence[str],
+    nums: Sequence[float],
+    sheet: FactSheet | None,
+) -> list[str]:
+    """Why a superlative question is not backed by the fact sheet; empty when fine or no superlative (pure).
+
+    A question with ``SUPERLATIVE`` wording (latest, newest, top, only, mới nhất, ...) claims that its
+    gold rows and figures are the extreme of a set. ``gold`` is every gold key of the draft; it must
+    not be empty unless ``nums`` states a figure. Each document key in ``docs`` (a subset of ``gold``)
+    must be a ``line_keys`` row of the sheet (newest/oldest document or ranked row). Observation keys
+    are not checked by name: an observation's extreme is the ``latest=`` series figure, so each figure
+    in ``nums`` must be a sheet number. Without a sheet nothing can back the claim: it is rejected.
+    """
+    if not SUPERLATIVE.search(question):
+        return []
+    if sheet is None:
+        return ["superlative question has no fact sheet to back it"]
+    reasons: list[str] = []
+    if not gold and not nums:
+        reasons.append("superlative question names no fact-sheet-backed key or figure")
+    reasons += [
+        f"superlative gold key not backed by a fact-sheet line: {k}"
+        for k in docs
+        if k not in sheet.line_keys
+    ]
+    for value in nums:
+        tol = INT_TOL if float(value).is_integer() else FLOAT_TOL
+        if not math.isfinite(value) or not any(
+            abs(value - f) <= tol * abs(f) for f in sheet.figures
+        ):
+            reasons.append(f"superlative figure {value:g} not in fact sheet of {sheet.source_key}")
+    return reasons
 
 
 def fact_reasons(cat: str, nums: Sequence[float], sheet: FactSheet | None) -> list[str]:
@@ -416,7 +477,7 @@ WHERE s.local_only IS FALSE AND d.external_id IS NOT NULL
 """
 
 _RANK_OBS_SQL = """
-SELECT s.provider, s.name, o.external_id, o.metric,
+SELECT s.provider, s.name, o.external_id, o.metric, coalesce(o.unit, '') AS unit,
        coalesce(o.symbol, o.region, to_char(o.observed_at AT TIME ZONE :tz, 'YYYY-MM-DD HH24:MI')) AS title,
        o.value
 FROM observations o JOIN sources s ON s.id = o.source_id
@@ -424,8 +485,8 @@ WHERE s.local_only IS FALSE AND o.is_current AND o.value IS NOT NULL AND o.exter
 """
 
 _EDGES_SQL = """
-SELECT provider, name, title, observed_at, rn_new, rn_old FROM (
-  SELECT s.provider, s.name, d.title, v.observed_at,
+SELECT provider, name, title, external_id, observed_at, rn_new, rn_old FROM (
+  SELECT s.provider, s.name, d.title, d.external_id, v.observed_at,
          row_number() OVER (PARTITION BY s.id ORDER BY v.observed_at DESC) AS rn_new,
          row_number() OVER (PARTITION BY s.id ORDER BY v.observed_at ASC) AS rn_old
   FROM documents d
@@ -437,7 +498,7 @@ SELECT provider, name, title, observed_at, rn_new, rn_old FROM (
 
 
 def _source_rankings(
-    docs: Sequence[tuple[str, str, str]], obs: Sequence[tuple[str, str, str, float]]
+    docs: Sequence[tuple[str, str, str]], obs: Sequence[tuple[str, str, str, str, float]]
 ) -> list[RankFact]:
     """Rank facts of one source: its observations when it has any, else its document labels (pure).
 
@@ -459,9 +520,9 @@ async def load_fact_sheets(
     """
     series: dict[str, list[SeriesFact]] = {}
     days: dict[str, dict[str, int]] = {}
-    edges: dict[str, list[tuple[str, datetime, str]]] = {}
+    edges: dict[str, list[tuple[str, datetime, str, str]]] = {}
     rank_docs: dict[str, list[tuple[str, str, str]]] = {}
-    rank_obs: dict[str, list[tuple[str, str, str, float]]] = {}
+    rank_obs: dict[str, list[tuple[str, str, str, str, float]]] = {}
     async with engine.connect() as conn:
         for r in (await conn.execute(text(_SERIES_SQL))).all():
             series.setdefault(source_key(r.provider, r.name), []).append(
@@ -481,8 +542,9 @@ async def load_fact_sheets(
             days.setdefault(source_key(r.provider, r.name), {})[r.day] = int(r.n)
         for r in (await conn.execute(text(_EDGES_SQL))).all():
             label = "newest document" if r.rn_new == 1 else "oldest document"
-            edges.setdefault(source_key(r.provider, r.name), []).append(
-                (label, r.observed_at, r.title or "")
+            skey = source_key(r.provider, r.name)
+            edges.setdefault(skey, []).append(
+                (label, r.observed_at, r.title or "", f"{skey}/{r.external_id}")
             )
         for r in (await conn.execute(text(_RANK_DOCS_SQL))).all():
             key = source_key(r.provider, r.name)
@@ -492,7 +554,7 @@ async def load_fact_sheets(
         for r in (await conn.execute(text(_RANK_OBS_SQL), {"tz": TZ_NAME})).all():
             key = source_key(r.provider, r.name)
             rank_obs.setdefault(key, []).append(
-                (f"{key}/{r.external_id}", r.metric, r.title or "", float(r.value))
+                (f"{key}/{r.external_id}", r.metric, r.unit, r.title or "", float(r.value))
             )
     return {
         key: build_fact_sheet(
