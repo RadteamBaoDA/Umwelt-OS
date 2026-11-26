@@ -817,7 +817,7 @@ def _query_error_result(exc: Exception) -> str:
 
     Reader busy/unavailable and guard ``ValueError`` keep their model-facing text; a statement timeout
     becomes ``query_timeout``; an allowlisted SQLSTATE (:func:`_fixable_sql_error`) returns the database's
-    one-line message (plus a uuid hint); anything else reports only the exception type.
+    one-line message (plus a uuid hint, or the view column list for an undefined column); anything else reports only the exception type.
     """
     if isinstance(exc, ChatSqlReaderBusyError):
         return json.dumps({"error": "sql_reader_busy", "rows": []})
