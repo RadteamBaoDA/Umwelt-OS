@@ -26,7 +26,6 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 
@@ -54,7 +53,14 @@ from modules.chat._db_attributes import (
 from modules.chat._db_attributes import (
     hot_cache_snapshots as _hot_cache_snapshots,
 )
-from modules.chat._db_errors import _UUID_HINT, _fixable_sql_error
+from modules.chat._db_errors import (
+    _COLUMN_HINT,
+    _UUID_HINT,
+    DOCUMENT_COLUMNS,
+    OBSERVATION_COLUMNS,
+    _fixable_sql_error,
+    _is_statement_timeout,
+)
 from modules.chat._db_scope import (
     SourceScopes,
     document_scope_filter,
@@ -177,7 +183,7 @@ def _db_query_base_properties() -> dict[str, Any]:
         "target": {
             "type": "string",
             "enum": ["observations", "documents", "both"],
-            "description": "Which collected tables to query in structured mode. Event and news feeds only have documents; documents are added automatically when a requested provider is not a measurement provider. Each row carries `attributes` (provider facts such as quake depth, CVE vendor, score, season/episode, OHLC), and observations carry `latitude`/`longitude` and `source_name` (the owner's label, often the only place name). For TV/media rows the air or release time is `attributes.release_date`, not `observed_at` (collection time). An empty observation result lists `available_series` to retry with valid provider/metric/symbol/region.",
+            "description": "Which collected tables to query in structured mode. Event and news feeds only have documents; documents are added automatically when a requested provider is not a measurement provider. Each row carries `attributes` (provider facts such as quake depth, CVE vendor, season/episode, OHLC; a metric such as cve_base_score is a scoped_observations `metric` value, not an attribute), and observations carry `latitude`/`longitude` and `source_name` (the owner's label, often the only place name). For TV/media rows the air or release time is `attributes.release_date`, not `observed_at` (collection time). published_at is often NULL for feeds: for 'collected' or when it is empty use observed_at, and filter a feed by provider, not by URL. An empty observation result lists `available_series` to retry with valid provider/metric/symbol/region.",
         },
         "providers": {
             "type": "array",
@@ -285,13 +291,10 @@ def build_db_query_tool_spec(*, sql_enabled: bool = True) -> dict[str, Any]:
                 "(PostgreSQL observations & documents + connector snapshot metadata). "
                 "Supports 'structured' filter/aggregation mode and 'sql' read-only SELECT mode "
                 "against the pre-scoped views `scoped_observations` "
-                "(columns: id, source_id, provider, metric, symbol, region, value, unit, currency, "
-                "observed_at, published_at, quality, is_current, document_id, document_version_id, "
-                "latitude, longitude, attributes; "
+                f"(columns: {OBSERVATION_COLUMNS}; "
                 "a row is hidden only when a newer revision of the same observed_at exists) "
                 "and `scoped_documents` "
-                "(columns: id, source_id, provider, title, canonical_url, published_at, observed_at, "
-                "language, content_excerpt, document_version_id, attributes). "
+                f"(columns: {DOCUMENT_COLUMNS}). "
                 "Measurement providers (prices, rates, weather, macro series) store numeric rows in "
                 "observations. News and event feeds (earthquake, alert and news providers) store "
                 "documents only, so use target='documents' or 'both' for them; observations are empty "
@@ -441,21 +444,6 @@ def _format_arg_errors(exc: ValidationError) -> str:
         for err in exc.errors(include_input=False, include_url=False)
     ]
     return ("invalid_arguments: " + "; ".join(parts))[:_MAX_ARG_ERROR_CHARS]
-
-
-def _is_statement_timeout(exc: BaseException) -> bool:
-    """True when ``exc`` (or its wrapped driver error chain) is a Postgres statement timeout (57014)."""
-    seen: BaseException | None = exc
-    for _ in range(5):
-        if seen is None:
-            return False
-        if getattr(seen, "sqlstate", None) == "57014" or type(seen).__name__ == (
-            "QueryCanceledError"
-        ):
-            return True
-        nxt = getattr(seen, "orig", None) if isinstance(seen, DBAPIError) else None
-        seen = nxt or seen.__cause__
-    return False
 
 
 def _escape_sql_colons(sql: str) -> str:
@@ -844,6 +832,8 @@ def _query_error_result(exc: Exception) -> str:
         )
     if detail := _fixable_sql_error(exc):
         hint = {"hint": _UUID_HINT} if "uuid" in detail else {}
+        if "column" in detail and "does not exist" in detail:
+            hint = {"hint": _COLUMN_HINT}  # 42703: list the real columns so the retry is valid
         return json.dumps({"error": f"query_failed: {detail}", "rows": [], **hint})
     return json.dumps({"error": f"query_execution_failed: {type(exc).__name__}", "rows": []})
 

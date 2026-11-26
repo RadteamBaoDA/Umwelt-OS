@@ -16,6 +16,20 @@ _UUID_HINT = (
     "id, source_id and document_version_id are uuid: no min/max/LIKE on them; pick one with "
     "(array_agg(document_version_id))[1]; filter a feed by provider = '<id>'"
 )
+# Single source for the SQL-mode view columns: the tool description and the undefined-column hint share it.
+OBSERVATION_COLUMNS = (
+    "id, source_id, provider, metric, symbol, region, value, unit, currency, observed_at, "
+    "published_at, quality, is_current, document_id, document_version_id, latitude, longitude, "
+    "attributes"
+)
+DOCUMENT_COLUMNS = (
+    "id, source_id, provider, title, canonical_url, published_at, observed_at, language, "
+    "content_excerpt, document_version_id, attributes"
+)
+_COLUMN_HINT = (
+    f"scoped_observations columns: {OBSERVATION_COLUMNS}. "
+    f"scoped_documents columns: {DOCUMENT_COLUMNS}"
+)
 
 
 def _fixable_sql_error(exc: BaseException) -> str | None:
@@ -44,3 +58,18 @@ def _fixable_sql_error(exc: BaseException) -> str | None:
         return None
     lines = str(matched).splitlines()
     return lines[0][:_MAX_ERROR_DETAIL_CHARS] if lines else None
+
+
+def _is_statement_timeout(exc: BaseException) -> bool:
+    """True when ``exc`` (or its wrapped driver error chain) is a Postgres statement timeout (57014)."""
+    seen: BaseException | None = exc
+    for _ in range(5):
+        if seen is None:
+            return False
+        if getattr(seen, "sqlstate", None) == "57014" or type(seen).__name__ == (
+            "QueryCanceledError"
+        ):
+            return True
+        nxt = getattr(seen, "orig", None) if isinstance(seen, DBAPIError) else None
+        seen = nxt or seen.__cause__
+    return False

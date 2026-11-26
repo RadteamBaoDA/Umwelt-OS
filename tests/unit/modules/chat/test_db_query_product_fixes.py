@@ -196,18 +196,43 @@ def test_label_number_pattern_is_bound_and_escaped() -> None:
     assert "substring(" in str(compiled).lower()
     assert "Max elevation" not in str(compiled)
     assert (
-        r"(?i)(?:^|[;\n])[ \t]*Max\ elevation:\s*(-?[0-9]+(?:\.[0-9]+)?)"
+        r"(?i)(?:^|[;,\n])[ \t]*Max\ elevation(?::\s*|[ \t]+)(-?[0-9]+(?:\.[0-9]+)?)"
         r"(?![A-Za-z0-9_]|\.[A-Za-z0-9])" in compiled.params.values()
     )
 
 
+def _label_pattern(label: str) -> str:
+    expr = _db_aggregates._label_number(DocumentVersion.content, label)
+    return next(
+        v for v in expr.compile(dialect=postgresql.dialect()).params.values() if isinstance(v, str)
+    )
+
+
+def test_label_number_reads_prose_label_after_comma() -> None:
+    text = (
+        "Internet outage signal in Seychelles (bgp), started 2026-11-11T17:30:00+00:00, "
+        "lasting 18642 min"
+    )
+    match = re.search(_label_pattern("lasting"), text)
+    assert match is not None and match.group(1) == "18642"
+
+
+def test_undefined_column_error_lists_view_columns() -> None:
+    out = json.loads(
+        db_query._query_error_result(_wrapped("42703", 'column "excerpt" does not exist'))
+    )
+    assert "content_excerpt" in out["hint"]
+
+
 def test_label_number_pattern_is_linear_on_long_input() -> None:
     """The extraction regex has no nested quantifiers: a long hostile text matches in linear time."""
-    pattern = r"(?i)(?:^|[;\n])[ \t]*" + re.escape("Views") + r":\s*(-?[0-9]+(?:\.[0-9]+)?)"
+    pattern = _label_pattern("Views")
     text = ";" + " " * 50_000 + "Views:" + " " * 50_000 + "x" + "1" * 50_000
     start = time.perf_counter()
     re.search(pattern, text)
     re.search(pattern, "\n" * 50_000 + "; " * 20_000)
+    re.search(pattern, "," + " " * 50_000 + "Views" + " " * 50_000 + "x")
+    re.search(pattern, ", " * 30_000 + "Views" + "\t" * 30_000)
     assert time.perf_counter() - start < 2.0
 
 

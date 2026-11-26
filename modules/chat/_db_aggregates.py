@@ -77,7 +77,10 @@ def _document_columns() -> list[Any]:
 
 
 def _label_number(content: Any, label: str) -> Any:
-    """Numeric value of the first ``Label: <number>`` segment of ``content`` (NULL when absent).
+    """Numeric value of the first ``Label: <number>`` or prose ``, label <number>`` segment of ``content`` (NULL when absent).
+
+    The label must start a record or follow ``;``, ``,`` or a newline; then comes ``:`` (optional
+    whitespace) or spaces/tabs only, so ", lasting 18642 min" reads 18642.
 
     The label is ``re.escape``d and sent as a bound parameter, never inlined in SQL text. The capture
     group only matches ``-?digits(.digits)?`` so the ``::numeric`` cast cannot fail. The value must not be
@@ -87,9 +90,9 @@ def _label_number(content: Any, label: str) -> Any:
     separator, so a run of newlines or spaces cannot trigger quadratic backtracking.
     """
     pattern = (
-        r"(?i)(?:^|[;\n])[ \t]*"
+        r"(?i)(?:^|[;,\n])[ \t]*"
         + re.escape(label)
-        + r":\s*(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_]|\.[A-Za-z0-9])"
+        + r"(?::\s*|[ \t]+)(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_]|\.[A-Za-z0-9])"
     )
     return cast(func.substring(content, pattern), Numeric)
 
