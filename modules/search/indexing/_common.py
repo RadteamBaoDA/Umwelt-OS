@@ -6,6 +6,7 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Literal
 from uuid import UUID
 
 from redis.asyncio import Redis
@@ -33,7 +34,17 @@ from modules.search.models import IndexGeneration, SearchIndexItem
 from modules.settings import public as ai_settings
 from modules.sources.public import SourceReadProjection as Source
 
-MAX_VECTOR_DIMENSIONS = 2000  # pgvector HNSW vector index limit.
+# pgvector HNSW limits per storage type: ``vector`` 2000 dimensions, ``halfvec`` 4000.
+HNSW_VECTOR_MAX = 2000
+HNSW_HALFVEC_MAX = 4000
+
+# Largest accepted embedding. Sizes above HNSW_HALFVEC_MAX are served by the bit tier.
+MAX_VECTOR_DIMENSIONS = 4096
+
+# Hamming candidates fetched per bit-tier query, reranked by exact cosine before the final cut.
+BIT_RERANK_CANDIDATES = 2000
+
+VectorTier = Literal["vector", "halfvec", "bit"]
 
 
 AUTO_INDEX_CURSOR_KEY = "search:auto:generation-cursor"
@@ -202,6 +213,38 @@ def _rate_limited(exc: BaseException) -> bool:
     if isinstance(exc, ModelGatewayUnavailable):
         return True
     return getattr(exc.__cause__, "status_code", None) == 429
+
+
+def vector_tier(dimensions: int) -> VectorTier:
+    """Return the HNSW storage tier that serves a generation of ``dimensions`` (``1..4096``).
+
+    ``vector`` up to 2000 (the pre-existing index shape), ``halfvec`` from 2001 to 4000, ``bit``
+    (Hamming on ``binary_quantize``, exact cosine rerank in the query) from 4001 to 4096.
+
+    Raises:
+        ValueError: ``dimensions`` is outside ``1..MAX_VECTOR_DIMENSIONS``.
+    """
+    if not 1 <= dimensions <= MAX_VECTOR_DIMENSIONS:
+        raise ValueError("Invalid generation dimensions")
+    if dimensions <= HNSW_VECTOR_MAX:
+        return "vector"
+    if dimensions <= HNSW_HALFVEC_MAX:
+        return "halfvec"
+    return "bit"
+
+
+def vector_expression(tier: VectorTier, dimensions: int, column: str = "embedding") -> str:
+    """Return the cast expression indexed by the tier's HNSW index and ordered by the query.
+
+    The index (``search_index_items``, unqualified ``embedding``) and the query (``i.embedding``)
+    must produce the same expression text, otherwise the planner cannot use the partial index.
+    Only pass a trusted column reference; the result is interpolated into SQL.
+    """
+    if tier == "vector":
+        return f"{column}::vector({dimensions})"
+    if tier == "halfvec":
+        return f"{column}::halfvec({dimensions})"
+    return f"binary_quantize({column})::bit({dimensions})"
 
 
 def _vector_literal(values: list[float]) -> str:

@@ -115,6 +115,12 @@ class TestEmbeddingValuesValidation:
         with pytest.raises(ValueError, match="Embedding dimensions do not match"):
             embedding_values(response, expected_dimensions=3)
 
+    def test_3072_dimension_embedding_accepted(self) -> None:
+        """A 3072-dimension embedding (halfvec tier) passes validation against its own size."""
+        response = {"data": [{"embedding": [0.1] * 3072}]}
+        values, _ = embedding_values(response, expected_dimensions=3072)
+        assert len(values) == 3072
+
     def test_dimensions_exceeding_max_rejected(self) -> None:
         """Verify embedding exceeding MAX_VECTOR_DIMENSIONS (2000) raises ValueError."""
         response = {"data": [{"embedding": [0.1] * (MAX_VECTOR_DIMENSIONS + 1)}]}

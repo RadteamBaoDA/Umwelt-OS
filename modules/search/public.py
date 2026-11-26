@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import Select, and_, false, func, or_, select, text
+from sqlalchemy import Select, TextClause, and_, false, func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -35,10 +35,14 @@ from modules.knowledge.documents.public import (
     DocumentVersionReadProjection as DocumentVersion,
 )
 from modules.search.indexing import (
+    BIT_RERANK_CANDIDATES,
+    VectorTier,
     configured_embedding,
     embedding_values,
     gateway,
     purge_version_embeddings,  # noqa: F401  # public re-export (Search owner contract)
+    vector_expression,
+    vector_tier,
 )
 from modules.search.models import IndexGeneration, SearchIndexItem
 from modules.search.schemas import (
@@ -470,6 +474,57 @@ async def _lexical_ids(
     return list((await session.scalars(statement)).all())
 
 
+# Joins shared by every tier's candidate query. Filters are appended to the innermost WHERE.
+_VECTOR_FROM = (
+    "FROM search_index_items i "
+    "JOIN search_index_generations g ON g.id = i.generation_id "
+    "JOIN document_chunks c ON c.id = i.chunk_id "
+    "JOIN document_versions v ON v.id = c.document_version_id "
+    "JOIN documents d ON d.id = v.document_id "
+    "JOIN sources s ON s.id = d.source_id "
+)
+
+
+def _vector_statement(tier: VectorTier, dimensions: int, where_sql: str) -> tuple[TextClause, int]:
+    """Return the bounded cosine candidate query for one storage tier and its ``hnsw.ef_search``.
+
+    ``where_sql`` holds every filter (generation literal, workspace, destination, source fences,
+    request filters) and is placed before the first LIMIT, so the index predicate and fences apply
+    before candidates are cut. The inner ORDER BY is the bare index expression so the HNSW index can
+    serve it (an extra sort key disables index ordering); the outer sort keeps ties deterministic.
+
+    ``vector`` and ``halfvec`` order by the index expression directly. ``bit`` (Hamming on
+    ``binary_quantize``) fetches ``:candidates`` rows, then reranks them by exact cosine on the full
+    vector and returns ``:limit`` rows. Callers must bind ``candidates`` for the bit tier.
+    """
+    if tier == "bit":
+        hamming = vector_expression("bit", dimensions, "i.embedding")
+        exact = f"q.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions}))"
+        statement = text(
+            "SELECT t.chunk_id FROM ("  # noqa: S608  # interpolates only an int dimension and fixed clause fragments; values are bound
+            f"SELECT q.chunk_id AS chunk_id, {exact} AS dist FROM ("
+            f"SELECT i.chunk_id AS chunk_id, i.embedding AS embedding {_VECTOR_FROM}"
+            f"WHERE {where_sql} "
+            f"ORDER BY {hamming} <~> binary_quantize(CAST(:embedding AS vector({dimensions}))) "
+            "LIMIT :candidates"
+            ") q ORDER BY dist LIMIT :limit"
+            ") t ORDER BY t.dist, t.chunk_id"
+        )
+        return statement, 1000
+    distance = (
+        f"{vector_expression(tier, dimensions, 'i.embedding')} "
+        f"<=> CAST(:embedding AS {tier}({dimensions}))"
+    )
+    statement = text(
+        "SELECT t.chunk_id FROM ("  # noqa: S608  # interpolates only an int dimension and fixed clause fragments; values are bound
+        f"SELECT i.chunk_id AS chunk_id, {distance} AS dist {_VECTOR_FROM}"
+        f"WHERE {where_sql} "
+        f"ORDER BY {distance} LIMIT :limit"
+        ") t ORDER BY t.dist, t.chunk_id"
+    )
+    return statement, 100
+
+
 async def _vector_ids(
     session: AsyncSession,
     request: SearchRequest,
@@ -534,25 +589,13 @@ async def _vector_ids(
     if request.filters.date_to is not None:
         clauses.append("coalesce(d.published_at, d.observed_at, v.observed_at) <= :date_to")
         params["date_to"] = request.filters.date_to
-    distance = f"i.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions}))"
-    # The inner ORDER BY is the bare distance expression so the HNSW index can serve it (an extra
-    # chunk_id sort key disables index ordering); all filters stay before the LIMIT. The outer sort
-    # restores deterministic tie-breaking and order under relaxed iterative scans.
-    statement = text(
-        "SELECT t.chunk_id FROM ("  # noqa: S608  # interpolates only an int dimension and fixed clause fragments; values are bound
-        f"SELECT i.chunk_id AS chunk_id, {distance} AS dist FROM search_index_items i "
-        "JOIN search_index_generations g ON g.id = i.generation_id "
-        "JOIN document_chunks c ON c.id = i.chunk_id "
-        "JOIN document_versions v ON v.id = c.document_version_id "
-        "JOIN documents d ON d.id = v.document_id "
-        "JOIN sources s ON s.id = d.source_id "
-        f"WHERE {' AND '.join(clauses)} "
-        f"ORDER BY {distance} LIMIT :limit"
-        ") t ORDER BY t.dist, t.chunk_id"
-    )
+    tier = vector_tier(dimensions)
+    statement, ef_search = _vector_statement(tier, dimensions, " AND ".join(clauses))
+    if tier == "bit":
+        params["candidates"] = BIT_RERANK_CANDIDATES
     # Transaction-local: filtered HNSW scans keep scanning until LIMIT rows survive the filters.
     await session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
-    await session.execute(text("SET LOCAL hnsw.ef_search = 100"))
+    await session.execute(text(f"SET LOCAL hnsw.ef_search = {ef_search}"))
     return list((await session.scalars(statement, params)).all())
 
 

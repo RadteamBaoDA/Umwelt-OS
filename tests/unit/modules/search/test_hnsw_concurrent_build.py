@@ -74,6 +74,62 @@ async def test_statements_are_concurrent_idempotent_and_partial() -> None:
         indexing.vector_index_statements(generation_id, indexing.MAX_VECTOR_DIMENSIONS + 1)
 
 
+def _create_sql(generation_id: UUID, dimensions: int) -> str:
+    """Return only the CREATE statement for one generation at the given size."""
+    return indexing.vector_index_statements(generation_id, dimensions)[1]
+
+
+async def test_statements_use_vector_tier_up_to_2000() -> None:
+    """Sizes up to 2000 keep the exact pre-tier DDL so existing indexes stay valid by name."""
+    generation_id = uuid4()
+    name = indexing.vector_index_name(generation_id)
+    assert _create_sql(generation_id, 2000) == (
+        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON search_index_items "
+        "USING hnsw ((embedding::vector(2000)) vector_cosine_ops) "
+        f"WHERE generation_id = '{generation_id}' AND status = 'succeeded'"
+    )
+
+
+async def test_statements_use_halfvec_tier_from_2001_to_4000() -> None:
+    generation_id = uuid4()
+    for dimensions in (2001, 3072, 4000):
+        create = _create_sql(generation_id, dimensions)
+        assert f"((embedding::halfvec({dimensions})) halfvec_cosine_ops)" in create
+        assert f"generation_id = '{generation_id}' AND status = 'succeeded'" in create
+
+
+async def test_statements_use_bit_tier_above_4000() -> None:
+    generation_id = uuid4()
+    create = _create_sql(generation_id, 4096)
+    assert "USING hnsw ((binary_quantize(embedding)::bit(4096)) bit_hamming_ops)" in create
+    assert f"WHERE generation_id = '{generation_id}' AND status = 'succeeded'" in create
+
+
+@pytest.mark.parametrize(
+    ("dimensions", "tier"),
+    [
+        (1, "vector"),
+        (2000, "vector"),
+        (2001, "halfvec"),
+        (4000, "halfvec"),
+        (4001, "bit"),
+        (4096, "bit"),
+    ],
+)
+async def test_vector_tier_boundaries(dimensions: int, tier: str) -> None:
+    assert indexing.vector_tier(dimensions) == tier
+
+
+@pytest.mark.parametrize("dimensions", [0, -1, indexing.MAX_VECTOR_DIMENSIONS + 1])
+async def test_vector_tier_rejects_out_of_range(dimensions: int) -> None:
+    with pytest.raises(ValueError, match="Invalid generation dimensions"):
+        indexing.vector_tier(dimensions)
+
+
+async def test_max_vector_dimensions_is_4096() -> None:
+    assert indexing.MAX_VECTOR_DIMENSIONS == 4096
+
+
 async def test_build_runs_on_autocommit_with_timeouts_lifted_and_reset() -> None:
     log: list[str] = []
     generation_id = uuid4()
@@ -363,6 +419,24 @@ async def test_build_job_skips_a_missing_or_non_running_generation(
         await indexing.build_search_vector_index(ctx, str(generation_id), 3)  # type: ignore[arg-type]
     assert log == []
     assert any(str(generation_id) in r.getMessage() for r in caplog.records)
+
+
+async def test_activate_generation_accepts_4096_dimensions() -> None:
+    class _Active:
+        async def scalar(self, _statement: Any) -> Any:
+            return None
+
+        async def execute(self, _statement: Any) -> None:
+            return None
+
+        async def flush(self) -> None:
+            return None
+
+    generation = SimpleNamespace(id=uuid4(), dimensions=4096, status="running", error_code=None)
+    await indexing.activate_generation(
+        _Active(), generation, scope=SimpleNamespace(workspace_id=uuid4())
+    )  # type: ignore[arg-type]
+    assert generation.status == "active"
 
 
 async def test_activate_generation_no_longer_creates_an_index_in_the_transaction() -> None:

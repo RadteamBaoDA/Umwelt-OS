@@ -24,6 +24,7 @@ from modules.search.indexing._common import (
     ACTIVE_INDEX_CURSOR_KEY,
     AUTO_INDEX_CURSOR_KEY,
     AUTO_INDEX_RETRY_DELAY,
+    BIT_RERANK_CANDIDATES,
     INDEX_EVENT_ITEMS,
     INDEX_EVENT_SECONDS,
     INDEX_RUN_BATCH_ITEMS,
@@ -35,6 +36,7 @@ from modules.search.indexing._common import (
     SCAN_PAGE,
     EmbeddingAuthority,
     IndexProjection,
+    VectorTier,
     _admit,
     _commit_index_change,
     _index_projection,
@@ -45,6 +47,8 @@ from modules.search.indexing._common import (
     embedding_values,
     gateway,
     logger,
+    vector_expression,
+    vector_tier,
 )
 from modules.search.indexing._generations import (
     _dedupe_or_create,
@@ -96,6 +100,10 @@ from modules.sources import public as sources
 
 __all__ = [
     "MAX_VECTOR_DIMENSIONS",
+    "BIT_RERANK_CANDIDATES",
+    "VectorTier",
+    "vector_tier",
+    "vector_expression",
     "AUTO_INDEX_CURSOR_KEY",
     "ACTIVE_INDEX_CURSOR_KEY",
     "QUEUED_INDEX_CURSOR_KEY",

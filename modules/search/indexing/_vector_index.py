@@ -9,10 +9,23 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from core.database import direct_engine
 from core.workspaces.schemas import Scope
 from modules.knowledge.documents import public as documents
-from modules.search.indexing._common import MAX_VECTOR_DIMENSIONS
+from modules.search.indexing._common import (
+    MAX_VECTOR_DIMENSIONS,
+    VectorTier,
+    vector_expression,
+    vector_tier,
+)
 from modules.search.models import IndexGeneration
 
 logger = logging.getLogger("modules.search.indexing")
+
+# Operator class per tier. ``vector`` and ``halfvec`` keep their pre-tier names so existing
+# ``vector`` indexes still match; ``bit`` uses Hamming distance on the binary quantization.
+_OPCLASS: dict[VectorTier, str] = {
+    "vector": "vector_cosine_ops",
+    "halfvec": "halfvec_cosine_ops",
+    "bit": "bit_hamming_ops",
+}
 
 
 def vector_index_name(generation_id: UUID) -> str:
@@ -23,17 +36,21 @@ def vector_index_name(generation_id: UUID) -> str:
 def vector_index_statements(generation_id: UUID, dimensions: int) -> tuple[str, str]:
     """Return ``(drop_invalid_leftover, create_concurrently)`` SQL for one generation's HNSW index.
 
-    Identifier and dimensions originate from a UUID and a bounded integer (validated here), never from
-    request text, so f-string interpolation is safe. The partial predicate matches ``_vector_ids`` so the
-    planner can prove it.
+    The expression and operator class come from ``vector_tier`` and ``vector_expression``, the same
+    helpers ``_vector_ids`` uses, so the query's ORDER BY matches this index. Identifier and dimensions
+    originate from a UUID and a bounded integer (validated by ``vector_tier``), never from request text,
+    so f-string interpolation is safe. The partial predicate matches ``_vector_ids`` so the planner can
+    prove it.
+
+    Raises:
+        ValueError: ``dimensions`` is outside ``1..MAX_VECTOR_DIMENSIONS``.
     """
-    if not 1 <= dimensions <= MAX_VECTOR_DIMENSIONS:
-        raise ValueError("Invalid generation dimensions")
+    tier = vector_tier(dimensions)
     name = vector_index_name(generation_id)
     drop = f"DROP INDEX CONCURRENTLY IF EXISTS {name}"
     create = (
         f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON search_index_items "
-        f"USING hnsw ((embedding::vector({dimensions})) vector_cosine_ops) "
+        f"USING hnsw (({vector_expression(tier, dimensions)}) {_OPCLASS[tier]}) "
         f"WHERE generation_id = '{generation_id}' AND status = 'succeeded'"
     )
     return drop, create
