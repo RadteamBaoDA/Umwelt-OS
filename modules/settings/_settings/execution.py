@@ -170,9 +170,8 @@ async def get_ai_execution_config(
             default=str,
         )
     )
-    # Model evidence/embedding validity identity: only what decides whether a model answers or an embedding
-    # space matches. Deliberately excludes the ai_settings row revision, web search config/consent, system
-    # prompts and owner prefs, so saving those never discards verified capabilities or search generations.
+    # Model evidence validity identity: only what decides whether a model answers. Excludes the settings row
+    # revision, web search config/consent, system prompts and owner prefs, so saving those keeps evidence.
     model_identity = _fingerprint(
         json.dumps(
             (
@@ -207,6 +206,7 @@ async def get_ai_execution_config(
         configuration_revision=revision,
         gateway_identity=identity,
         model_identity=model_identity,
+        embedding_identity=_embed_identity(scope, fence, defaults, providers, privacy, settings),
         endpoint_destination_id=default.destination_id,
         endpoint_policy_denied=default.policy_denied,
         gateway_credential_configured=default.credential_configured,
@@ -225,6 +225,52 @@ async def get_ai_execution_config(
         web_search_fallbacks=web_fallbacks,
         system_prompts=system_prompts,
         providers=providers,
+    )
+
+
+def _embed_identity(
+    scope: Scope,
+    fence: AccessFence,
+    defaults: ModelDefaults,
+    providers: dict[str, ProviderConfig],
+    privacy: PrivacySettings,
+    settings: Settings,
+) -> str:
+    """Fingerprint of only what changes stored embedding vectors; search generations are keyed on it.
+
+    Includes the embedding mapping (model, version, provider, dimensions, requested_dimensions), that
+    provider's kind/endpoint/key/destination, embedding egress consent and the allowlists. Other roles'
+    mappings (chat, brief, vision...) and their providers are excluded on purpose: a chat model change must
+    not invalidate the active generation and force a full re-embed. Pure; no I/O.
+    """
+    mapping = defaults.embedding
+    provider = providers.get((mapping.provider_id if mapping else None) or DEFAULT_PROVIDER_ID)
+    return _fingerprint(
+        json.dumps(
+            (
+                str(scope.workspace_id),
+                scope_actor(scope),
+                fence.membership_revision,
+                fence.configuration_revision,
+                mapping.model_dump() if mapping else None,
+                (
+                    provider.kind,
+                    provider.base_url,
+                    _fingerprint(provider.api_key),
+                    provider.destination_id,
+                    provider.policy_denied,
+                )
+                if provider
+                else None,
+                privacy.model_dump(include={"allow_remote_embeddings", "embedding_destinations"}),
+                tuple(sorted(settings.ai_allowed_endpoint_hosts)),
+                tuple(sorted(settings.ai_allowed_endpoint_cidrs)),
+                _fingerprint(settings.ai_credential_encryption_key.get_secret_value()),
+            ),
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
     )
 
 

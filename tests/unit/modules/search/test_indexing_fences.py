@@ -34,7 +34,7 @@ def _config(revision: int = 5) -> Any:
     return SimpleNamespace(
         configuration_revision=revision,
         gateway_identity="g" * 64,
-        model_identity="g" * 64,
+        embedding_identity="g" * 64,
         endpoint_destination_id="dest",
         endpoint_policy_denied=False,
         gateway_api_key="k",

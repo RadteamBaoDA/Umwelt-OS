@@ -787,7 +787,7 @@ async def _hybrid_vector_candidates(
         previous = (
             mapping.model != generation.model_id
             or mapping.version != generation.model_version
-            or generation.gateway_identity != config.model_identity
+            or generation.gateway_identity != config.embedding_identity
         )
         if previous and generation.provider_id is None:
             raise ValueError("Previous generation has no recorded embedding provider")

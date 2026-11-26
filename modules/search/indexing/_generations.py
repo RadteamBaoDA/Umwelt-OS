@@ -219,7 +219,7 @@ async def create_generation_for_authority(
     return await _dedupe_or_create(
         session,
         mapping,
-        config.model_identity,
+        config.embedding_identity,
         scope=scope,
         multi_workspace_enabled=multi_workspace_enabled,
         access_fence=access_fence,

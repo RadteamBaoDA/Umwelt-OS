@@ -107,7 +107,7 @@ async def _prepare_index_run(
             mapping is None
             or mapping.model != generation.model_id
             or mapping.version != generation.model_version
-            or config.model_identity != generation.gateway_identity
+            or config.embedding_identity != generation.gateway_identity
         ):  # column stores model_identity
             if generation.status != "active":
                 before = await _index_projection(session, generation_id, scope=scope)

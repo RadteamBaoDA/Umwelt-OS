@@ -34,7 +34,7 @@ def _config(*, consent: list[str] | None = None, allowed: bool = True) -> AIExec
         access_configuration_revision=1,
         configuration_revision=5,
         gateway_identity=_ID,
-        model_identity=_NEW_IDENTITY,
+        embedding_identity=_NEW_IDENTITY,
         endpoint_destination_id="dest-new",
         gateway_base_url="http://new",
         gateway_api_key="k-new",

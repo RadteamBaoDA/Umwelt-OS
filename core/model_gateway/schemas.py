@@ -275,13 +275,15 @@ class AIExecutionConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _default_model_identity(cls, data: Any) -> Any:
-        """Fall back to ``gateway_identity`` when no separate ``model_identity`` is supplied.
+        """Fall back to ``gateway_identity`` when no separate ``model_identity``/``embedding_identity`` is supplied.
 
         Production (``resolve_ai_config``) always sets both. The fallback only serves hand-built configs and
         errs strict: evidence then invalidates on every config change, i.e. the pre-split behaviour.
         """
-        if isinstance(data, dict) and "model_identity" not in data and "gateway_identity" in data:
-            return {**data, "model_identity": data["gateway_identity"]}
+        if isinstance(data, dict) and "gateway_identity" in data:
+            for key in ("model_identity", "embedding_identity"):
+                if key not in data:
+                    data = {**data, key: data["gateway_identity"]}
         return data
 
     workspace_id: UUID
@@ -291,6 +293,8 @@ class AIExecutionConfig(BaseModel):
     configuration_revision: int = Field(ge=1)
     gateway_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     model_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # Fingerprint of only what changes embedding vectors; search generations are keyed on it.
+    embedding_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
     endpoint_destination_id: str | None
     endpoint_policy_denied: bool = False
     endpoint_allowed_cidrs: tuple[str, ...] = ()
