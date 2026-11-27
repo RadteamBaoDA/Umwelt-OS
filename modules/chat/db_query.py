@@ -38,6 +38,7 @@ from modules.chat._db_aggregates import (
     _observation_total_count,
     _select_ranked_documents,
     _select_structured_documents,
+    round_floats,
 )
 from modules.chat._db_attributes import (
     available_series,
@@ -680,10 +681,13 @@ def _query_error_result(exc: Exception) -> str:
 
 
 def _with_flags(raw: str, flags: dict[str, Any]) -> str:
-    """Merge result ``flags`` (e.g. ``scope_truncated``, ``timezone``) into a serialized tool result; no-op when empty."""
-    if not flags:
-        return raw
-    data = json.loads(raw)
+    """Merge result ``flags`` (e.g. ``scope_truncated``, ``timezone``) into a serialized tool result and round its floats.
+
+    Every query-tool result passes through here (SQL and structured mode), so float tails are rounded in one
+    place (:func:`round_floats`). The result is always re-serialized, even with no flags. Errors raised by
+    ``json.loads`` on a non-JSON ``raw`` propagate. Pure apart from that.
+    """
+    data = round_floats(json.loads(raw))
     if isinstance(data, dict):
         data.update(flags)
     return json.dumps(data, ensure_ascii=False, default=str)

@@ -24,6 +24,23 @@ def _round6(value: Any) -> float | None:
     return None if value is None else round(float(value), 6)
 
 
+def round_floats(node: Any) -> Any:
+    """Copy of a decoded tool payload with every float rounded for the model; the input is not mutated.
+
+    Floats with ``|x| >= 1`` get 6 decimals (``436.55260120927`` becomes ``436.552601``, keeping the integer
+    part of large values); smaller floats get 6 significant digits so tiny rates such as ``3.8691234e-05``
+    keep their precision. Dicts and lists are walked recursively; ints (including ids), strings, bools and
+    ``None`` pass through unchanged. NaN and infinity are returned as they are. Pure.
+    """
+    if isinstance(node, float):
+        return round(node, 6) if abs(node) >= 1 else float(format(node, ".6g"))
+    if isinstance(node, dict):
+        return {k: round_floats(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [round_floats(v) for v in node]
+    return node
+
+
 async def _observation_total_count(session: AsyncSession, obs_filters: list[Any]) -> int:
     """Exact number of observation rows matching ``obs_filters`` (one read-only ``COUNT``).
 
@@ -79,20 +96,22 @@ def _document_columns() -> list[Any]:
 def _label_number(content: Any, label: str) -> Any:
     """Numeric value of the first ``Label: <number>`` or prose ``, label <number>`` segment of ``content`` (NULL when absent).
 
-    The label must start a record or follow ``;``, ``,`` or a newline; then comes ``:`` (optional
-    whitespace) or spaces/tabs only, so ", lasting 18642 min" reads 18642.
+    The label must start a record or follow ``;``, ``:``, ``,`` or a newline (a colon lets
+    "Severity: Magnitude 7M" match); then comes ``:`` (optional whitespace) or spaces/tabs only, so
+    ", lasting 18642 min" reads 18642.
 
     The label is ``re.escape``d and sent as a bound parameter, never inlined in SQL text. The capture
     group only matches ``-?digits(.digits)?`` so the ``::numeric`` cast cannot fail. The value must not be
-    followed by identifier characters (``arXiv:2611.31228v1`` is an identifier, not the value 2611.31228),
-    so the trailing lookahead rejects a letter, digit, underscore, or a dot followed by a letter or digit.
+    followed by a digit, underscore, a dot then a letter or digit, or letters then a digit: those mark an
+    identifier (``arXiv:2611.31228v1`` is not the value 2611.31228). A glued unit letter ("7M", "18km")
+    is allowed, so gdacs "Magnitude 7M" reads 7.
     The pattern has no nested quantifiers and uses a space/tab class (not a whitespace star) after the
     separator, so a run of newlines or spaces cannot trigger quadratic backtracking.
     """
     pattern = (
-        r"(?i)(?:^|[;,\n])[ \t]*"
+        r"(?i)(?:^|[;,:\n])[ \t]*"
         + re.escape(label)
-        + r"(?::\s*|[ \t]+)(-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_]|\.[A-Za-z0-9])"
+        + r"(?::\s*|[ \t]+)(-?[0-9]+(?:\.[0-9]+)?)(?![0-9_]|\.[A-Za-z0-9]|[A-Za-z]+[0-9])"
     )
     return cast(func.substring(content, pattern), Numeric)
 

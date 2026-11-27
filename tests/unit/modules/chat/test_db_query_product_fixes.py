@@ -196,8 +196,8 @@ def test_label_number_pattern_is_bound_and_escaped() -> None:
     assert "substring(" in str(compiled).lower()
     assert "Max elevation" not in str(compiled)
     assert (
-        r"(?i)(?:^|[;,\n])[ \t]*Max\ elevation(?::\s*|[ \t]+)(-?[0-9]+(?:\.[0-9]+)?)"
-        r"(?![A-Za-z0-9_]|\.[A-Za-z0-9])" in compiled.params.values()
+        r"(?i)(?:^|[;,:\n])[ \t]*Max\ elevation(?::\s*|[ \t]+)(-?[0-9]+(?:\.[0-9]+)?)"
+        r"(?![0-9_]|\.[A-Za-z0-9]|[A-Za-z]+[0-9])" in compiled.params.values()
     )
 
 
@@ -478,3 +478,43 @@ def test_rank_by_description_says_no_invented_date_window() -> None:
     desc = db_query._db_query_parameter_properties()["rank_by"]["description"]
     assert "Leave date_from/date_to empty unless the question names a period" in desc
     assert "ranks observation values" in desc
+
+
+def test_with_flags_rounds_float_tails_and_keeps_other_values() -> None:
+    """Every float in a tool payload is rounded (ISS altitude tail dropped); ints, ids and strings are untouched."""
+    raw = json.dumps(
+        {"rows": [{"value": 439.90020720549, "n": 7, "id": "c7", "rate": 3.8691234e-05}]}
+    )
+    out = json.loads(db_query._with_flags(raw, {"timezone": "Asia/Ho_Chi_Minh"}))
+    assert out["rows"] == [{"value": 439.900207, "n": 7, "id": "c7", "rate": 3.86912e-05}]
+    assert out["timezone"] == "Asia/Ho_Chi_Minh"
+
+
+def test_round_floats_is_pure_and_keeps_special_values() -> None:
+    """Large values keep their integer part, tiny rates keep 6 significant digits, NaN and inf pass through."""
+    node = {
+        "value": 436.55260120927,
+        "rate": 3.8691234e-05,
+        "rows": [1795536713.0, True, None, "x"],
+        "nan": float("nan"),
+        "inf": float("inf"),
+    }
+    out = _db_aggregates.round_floats(node)
+    assert out["value"] == 436.552601 and out["rate"] == 3.86912e-05
+    assert out["rows"] == [1795536713.0, True, None, "x"]
+    assert out["nan"] != out["nan"] and out["inf"] == float("inf")
+    assert node["value"] == 436.55260120927  # input not mutated
+
+
+def test_label_number_reads_glued_unit_after_colon_field() -> None:
+    """gdacs 'Severity: Magnitude 7M, Depth:18km' yields 7 and 18 (a glued unit letter is not an identifier)."""
+    text = "Alert: Orange; Countries: China; Severity: Magnitude 7M, Depth:18km; From: 2026-10-22"
+    match = re.search(_label_pattern("Magnitude"), text)
+    assert match is not None and match.group(1) == "7"
+    depth = re.search(_label_pattern("Depth"), text)
+    assert depth is not None and depth.group(1) == "18"
+
+
+def test_label_number_does_not_read_arxiv_identifier_with_colon_start() -> None:
+    """'arXiv:2611.31228v1' stays an identifier now that a colon also starts a label segment."""
+    assert re.search(_label_pattern("arXiv"), "arXiv:2611.31228v1 Announce Type: new") is None
