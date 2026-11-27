@@ -420,3 +420,12 @@ def test_long_digit_identifier_is_not_a_claim() -> None:
     known = g.build_known([], [], "")
     report = g.check_grounding("ma 100261124205004625 [1]", [], known, has_citation=True)
     assert report.unverified == ()
+
+
+def test_item_id_number_is_not_a_claim() -> None:
+    """'item ID 50627836' is an identifier; only the score 65 is a data claim (mirrors the _SKIP_KEYS id skip)."""
+    stated = [n.raw for n in g.extract_numbers("item ID 50627836, score 65")]
+    assert stated == ["65"]
+    known = g.build_known([json.dumps({"id": 50627836, "score": 65})], [], "")
+    report = g.check_grounding("item ID 50627836, score 65 [1]", [], known, has_citation=True)
+    assert report.unverified == ()

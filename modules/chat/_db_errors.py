@@ -24,7 +24,9 @@ OBSERVATION_COLUMNS = (
 )
 DOCUMENT_COLUMNS = (
     "id, source_id, provider, title, canonical_url, published_at, observed_at, language, "
-    "content_excerpt, document_version_id, attributes"
+    "content_excerpt (first 600 characters only; a labelled field later in the text can be missing: "
+    "rank or filter by a labelled number with structured rank_by, which reads the full text), "
+    "document_version_id, attributes"
 )
 _COLUMN_HINT = (
     f"scoped_observations columns: {OBSERVATION_COLUMNS}. "

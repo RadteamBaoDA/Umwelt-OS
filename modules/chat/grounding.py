@@ -92,6 +92,8 @@ _COMMON_SKIPS = [
         # quadratically on long word runs (ReDoS). Labels are capped at the DNS limit of 63.
         r"\b(?=[\w-]{0,62}\d)[\w-]{1,63}(?:\.[\w-]{1,63}){0,8}\.(?:com|net|org|cn|vn|io|gov|edu|info|co|uk|jp|de|ru)\b",
         r"\[\d+(?:\s*[,\-–]\s*\d+)*\]",  # citation markers
+        # "item ID 50627836", "id: 42": an identifier, not a data value (tool data drops the same keys).
+        r"\b(?:item\s+)?id\b\s*[:#=]?\s*\d+",
         r"\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
         # An optional leading day range ("17–24/11", "17–24/11/2026") is part of the date, not a stray number.
         r"(?:\b\d{1,2}\s*[–\-]\s*)?\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}",

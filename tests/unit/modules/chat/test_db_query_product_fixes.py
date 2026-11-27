@@ -381,3 +381,100 @@ def test_label_number_does_not_read_identifiers_as_values() -> None:
     assert re.search(pattern, "arXiv:2611.31228.5") is None
     assert re.search(pattern, "arXiv: 12.5 km") is not None  # a real value still matches
     assert re.search(pattern, "arXiv:12.5 km").group(1) == "12.5"  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_rank_by_falls_back_to_observation_values_when_no_document_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A measurement feed whose record text lacks the label ranks its observation values when no document ranks."""
+    _rank_fakes(monkeypatch)
+
+    async def fake_no_rank(*_a: object, **_k: object) -> list[object]:
+        return []
+
+    monkeypatch.setattr(db_query, "_select_ranked_documents", fake_no_rank)
+    session = _CountSession(0)
+    args = db_query.QueryCollectedDataArgs(
+        target="documents", providers=["usgs"], rank_by="Magnitude", rank_order="asc", limit=3
+    )
+    out = json.loads(
+        await db_query._execute_structured_mode(
+            session,  # type: ignore[arg-type]
+            args,
+            workspace_id=uuid4(),
+            allowed_source_ids=[uuid4()],
+            date_from=None,
+            date_to=None,
+            evidence_list=[],
+        )
+    )
+    assert (
+        out["ranked_by"]["over"]
+        == "all matching observation values (no record text has this label)"
+    )
+    sql = str(session.stmts[0].compile(dialect=postgresql.dialect()))  # type: ignore[attr-defined]
+    assert "IS NOT NULL" in sql and "value ASC" in sql
+
+
+@pytest.mark.asyncio
+async def test_rank_by_never_falls_back_when_documents_ranked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When documents rank, observation values are not collected (ioda observations are not the ranked metric)."""
+    _rank_fakes(monkeypatch)
+    session = _CountSession(0)
+    args = db_query.QueryCollectedDataArgs(
+        target="documents", providers=["usgs"], rank_by="Magnitude", limit=1
+    )
+    out = json.loads(
+        await db_query._execute_structured_mode(
+            session,  # type: ignore[arg-type]
+            args,
+            workspace_id=uuid4(),
+            allowed_source_ids=[uuid4()],
+            date_from=None,
+            date_to=None,
+            evidence_list=[],
+        )
+    )
+    assert out["ranked_by"]["over"] == "all matching documents"
+    assert "observations" not in out and session.stmts == []
+
+
+@pytest.mark.asyncio
+async def test_collect_observations_ranks_values_when_requested() -> None:
+    """rank_values orders observations by value (asc here) with NULL values excluded, not by recency."""
+    session = _CountSession(0)
+    out: dict[str, object] = {}
+    await db_query._collect_observations(
+        session,  # type: ignore[arg-type]
+        db_query.QueryCollectedDataArgs(
+            target="observations", rank_by="Magnitude", rank_order="asc"
+        ),
+        workspace_id=uuid4(),
+        allowed_source_ids=[uuid4()],
+        date_from=None,
+        date_to=None,
+        out=out,
+        rank_values=True,
+    )
+    sql = str(session.stmts[0].compile(dialect=postgresql.dialect()))  # type: ignore[attr-defined]
+    assert "IS NOT NULL" in sql and "value ASC" in sql
+    assert (
+        out["ranked_by"]["over"]
+        == "all matching observation values (no record text has this label)"
+    )
+
+
+def test_sql_description_discloses_excerpt_limit() -> None:
+    """The sql_query description tells the model that content_excerpt is only the first 600 characters."""
+    spec = db_query.build_db_query_tool_spec(sql_enabled=True)
+    assert "content_excerpt (first 600 characters" in json.dumps(spec)
+
+
+def test_rank_by_description_says_no_invented_date_window() -> None:
+    """rank_by says date bounds stay empty unless the question names a period."""
+    desc = db_query._db_query_parameter_properties()["rank_by"]["description"]
+    assert "Leave date_from/date_to empty unless the question names a period" in desc
+    assert "ranks observation values" in desc
