@@ -74,7 +74,7 @@ def _db_query_base_properties() -> dict[str, Any]:
         },
         "text_query": {
             "type": "string",
-            "description": "Optional keyword match against document headline/body text only, ignoring Vietnamese accents ('gia vang' matches 'giá vàng'); it does not match provider or topic names (event feeds hold region, magnitude and depth, not the word 'earthquake'). Prefer providers=[...] to select a feed.",
+            "description": "Optional keyword match against document headline/body text only, ignoring Vietnamese accents ('gia vang' matches 'giá vàng'); it does not match provider or topic names (event feeds hold region, magnitude and depth, not the word 'earthquake'). Prefer providers=[...] to select a feed. Every word must appear (AND). Use the document's language: Vietnamese feeds need Vietnamese words ('no khi gas'), English feeds English ones; with no hit retry with one distinctive word or a synonym (blast/explosion) before saying nothing exists.",
         },
         "date_from": {
             "type": "string",

@@ -117,8 +117,8 @@ def test_db_query_tool_spec_is_pinned() -> None:
     import json
 
     digest = hashlib.sha256(json.dumps(build_db_query_tool_spec()).encode()).hexdigest()
-    # Re-pinned for the intended description changes (rank_by measurement and date guidance, excerpt limit).
-    assert digest == "19b0222b393f4f24be53b92ba3945fcea31d4d0b03bb6a1b2eb98f96607d6c73"
+    # Re-pinned for the intended description changes (rank_by measurement and date guidance, excerpt limit, text_query AND and language).
+    assert digest == "9075da7138ed9330ad7be9dc70dc1152d3481d99e39bf2ae1d94b8d6bfe96827"
 
 
 def test_provider_specs_realtime_tier_skip_embedding_and_retention() -> None:
@@ -841,3 +841,12 @@ async def test_structured_documents_rank_phrase_matches_first_within_source() ->
     await db_query._select_structured_documents(_Session(), [], 25, phrase_rank=rank)  # type: ignore[arg-type]
     over = captured[0].split("row_number() OVER (")[1].split(") AS source_rank")[0]
     assert over.index("regexp_replace") < over.index("coalesce")
+
+
+def test_text_query_description_says_every_word_must_match() -> None:
+    """text_query tells the model that all words must appear and to search in the document's language."""
+    desc = build_db_query_tool_spec()["function"]["parameters"]["properties"]["text_query"][
+        "description"
+    ]
+    assert "Every word must appear (AND)" in desc
+    assert "Use the document's language" in desc
