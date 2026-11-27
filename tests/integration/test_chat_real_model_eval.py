@@ -72,7 +72,6 @@ from tests.integration.chat_eval.cases_real import (
 )
 from tests.integration.chat_eval.gadget_note import gadget_note_for_turn
 from tests.integration.chat_eval.grading import (
-    NODATA,
     RowIds,
     citations_ok,
     cited_version_ids,
@@ -85,6 +84,7 @@ from tests.integration.chat_eval.grading import (
     min_recall_ok,
     missed_keys,
     recall,
+    says_no_data,
     scope_ids,
     scope_leak,
     tool_used,
@@ -473,7 +473,7 @@ def _grade(
         found = all(has_number(answer, n) for n in case.nums) and all(
             _assoc_ok(answer, label, n) for label, n in case.assoc
         )
-        nums_ok = found or (case.nums_or_nodata and bool(NODATA.search(answer)))
+        nums_ok = found or (case.nums_or_nodata and says_no_data(answer))
     texts_ok: bool | None = None
     if case.texts:
         texts_ok = all(re.search(t, answer, re.IGNORECASE) for t in case.texts)
@@ -485,7 +485,7 @@ def _grade(
         cite_ok = citations_ok(called, out["citations"], invalid_markers)
     empty_ok: bool | None = None
     if case.empty:
-        empty_ok = bool(NODATA.search(answer)) and not out["unverified"]
+        empty_ok = says_no_data(answer) and not out["unverified"]
     criteria: dict[str, Any] = {
         "tool_called": tool_used(
             leg, bool(called), out["retrieved_versions"], expects_no_tool=case.expects_no_tool

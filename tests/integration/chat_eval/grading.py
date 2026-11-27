@@ -29,6 +29,17 @@ NODATA = re.compile(
     r"\b0 (?:kết quả|tài liệu|bản ghi)|returned 0\b|\bzero (?:results|documents|rows)",
     re.IGNORECASE,
 )
+
+
+def says_no_data(answer: str) -> bool:
+    """True when the answer states the data is absent (en/vi), ignoring markdown emphasis.
+
+    ``**`` or ``_`` between words ("has **no Open-Meteo temperature**") would break the ``has no`` phrase, so
+    emphasis and code markers are removed before matching ``NODATA``. Pure; no I/O.
+    """
+    return bool(NODATA.search(re.sub(r"[*_`]+", "", answer)))
+
+
 _ID_KEYS = ("observations", "documents", "rows")
 # Phrases that mark a figure as excluded, wrong or superseded (English and Vietnamese). Matched per sentence
 # (see ``_SENTENCE_SPLIT``). Bare ``not``/``no``/``không``/``trước`` are deliberately absent: they occur in

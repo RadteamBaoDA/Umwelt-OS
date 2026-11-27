@@ -18,6 +18,7 @@ from tests.integration.chat_eval.grading import (
     min_recall_ok,
     missed_keys,
     recall,
+    says_no_data,
     scope_ids,
     scope_leak,
     summarize_recall,
@@ -448,3 +449,19 @@ def test_nodata_matches_long_noun_phrase_recorded() -> None:
     answer = "No OECD composite leading indicator values were recorded in the last 3 days."
     assert NODATA.search(answer)
     assert NODATA.search("There were 3 values recorded in the last 3 days.") is None
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "The collected data has **no Open-Meteo temperature for Paris** on 2026-11-26.",
+        "The collected data has *no* BTCUSDT price today.",
+    ],
+)
+def test_says_no_data_ignores_markdown_emphasis(answer: str) -> None:
+    """Bold or italic markers between 'has' and 'no' must not hide the no-data statement."""
+    assert says_no_data(answer)
+
+
+def test_says_no_data_rejects_answers_with_data() -> None:
+    assert not says_no_data("There were 3 values recorded in the last 3 days.")
