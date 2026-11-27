@@ -5,7 +5,8 @@ results, the evidence/web text and the user's own message, then looks for each n
 its table/chart widgets state. It only reports: the answer is never rewritten.
 
 A precise number (relative precision 1% or better) that is not in the data but equals the difference, sum,
-mean or percentage change of two data values is reported separately as ``derived``, not as unverified.
+mean or percentage change of two data values, or the reciprocal of one data value, is reported separately as
+``derived``, not as unverified.
 A number that is not in the data but appeared in an earlier assistant answer, next to a correction cue
 ("earlier", "đính chính"), is ``restated``: the model is retracting it. Without the cue it stays unverified.
 A number that is in the data but only in a row other than the one(s) its sentence cites with ``[n]`` is
@@ -94,6 +95,9 @@ _COMMON_SKIPS = [
         r"\[\d+(?:\s*[,\-–]\s*\d+)*\]",  # citation markers
         # "item ID 50627836", "id: 42": an identifier, not a data value (tool data drops the same keys).
         r"\b(?:item\s+)?id\b\s*[:#=]?\s*\d+",
+        # A digit run cut with an ellipsis is a quoted id prefix ("202611242025…" copied from a URL), not a
+        # value. The (?<!\d) anchor starts the match only at a run's first digit, so a long run is scanned once.
+        r"(?<!\d)\d{8,}\s*(?:…|\.\.\.)",
         r"\d{4}-\d{1,2}-\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?",
         # An optional leading day range ("17–24/11", "17–24/11/2026") is part of the date, not a stray number.
         r"(?:\b\d{1,2}\s*[–\-]\s*)?\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}",
@@ -443,6 +447,10 @@ class KnownNumbers:
         against a threshold the question or tool call stated (``add_anchor``); no sums, means or
         percentages with anchors. And true for the sum or mean of a whole returned row list (``_aggregates``).
 
+        Also true for the reciprocal of one data value (``1 / a``), since FX answers state the inverse rate
+        ("1 GBP = 1,1951 EUR" from 0.83673). Every candidate still needs the same relative tolerance, so a
+        low-precision number never qualifies.
+
         Pure, bounded (``_MAX_DERIVATION_BASE`` data operands, ``_MAX_ANCHORS`` anchors). Low-precision numbers ("14", "1.4") never qualify:
         with many operand pairs a loose tolerance would match nearly anything.
         """
@@ -452,6 +460,9 @@ class KnownNumbers:
                 continue
             lo, hi = value - tol * 1.0001, value + tol * 1.0001
             if any(lo <= g <= hi for g in self._aggregates):
+                return True
+            # FX answers often add the inverse rate ("1 GBP = 1,1951 EUR" from 0.83673).
+            if any(lo <= 1 / a <= hi for a in data if a):
                 return True
             for i, a in enumerate(data):
                 for b in data[i + 1 :]:

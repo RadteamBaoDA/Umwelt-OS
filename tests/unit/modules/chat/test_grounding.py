@@ -429,3 +429,27 @@ def test_item_id_number_is_not_a_claim() -> None:
     known = g.build_known([json.dumps({"id": 50627836, "score": 65})], [], "")
     report = g.check_grounding("item ID 50627836, score 65 [1]", [], known, has_citation=True)
     assert report.unverified == ()
+
+
+def test_reciprocal_of_a_data_value_is_derived() -> None:
+    """A reciprocal rate ("1 GBP = 1,1951 EUR" from 0.83673) is derived from the data, not unverified."""
+    known = g.build_known(['{"rows":[{"value":0.83673}]}'], [], "")
+    report = g.check_grounding(
+        "1 euro = 0,83673 GBP [1]. 1 GBP = 1,1951 euro [1].", [], known, has_citation=True
+    )
+    assert report.unverified == ()
+    assert "1,1951" in report.derived
+
+
+def test_ellipsis_cut_identifier_is_not_a_claim() -> None:
+    """A digit run cut with an ellipsis is a quoted id prefix ('202611242025…'), not a data value."""
+    assert g.extract_numbers("ma so (202611242025\u2026) goi y 20:25") == []
+
+
+def test_ellipsis_skip_is_linear_on_long_digit_runs() -> None:
+    """The ellipsis-cut skip is anchored to a digit-run start, so a long run is not rescanned per position."""
+    import time
+
+    start = time.perf_counter()
+    g.extract_numbers("1" * 200_000 + "x")
+    assert time.perf_counter() - start < 5.0
