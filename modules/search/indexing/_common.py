@@ -365,17 +365,19 @@ def previous_generation_authority(
     policy permits only that provider's destination while keeping the CURRENT privacy fields (consent flag,
     embedding destinations, local-only). Callers must still pass the result through ``may_send``, so a revoked
     consent or removed provider denies the send. Raises ``ValueError`` for a legacy generation with no
-    recorded provider or size.
+    recorded provider or size. The mapping destination is ``unknown`` for a missing or local provider and
+    ``remote`` otherwise, like ``mapping_for_override``.
     """
     if generation.provider_id is None or generation.dimensions is None:
         raise ValueError("Previous generation has no recorded embedding provider")
+    provider = config.providers.get(generation.provider_id)
     mapping = ModelMapping(
         model=generation.model_id,
         version=generation.model_version,
         provider_id=generation.provider_id,
         dimensions=generation.dimensions,
         requested_dimensions=generation.requested_dimensions,
-        destination="remote",
+        destination="unknown" if provider is None or provider.local else "remote",
     )
     old_config = ai_settings.derive_for_mapping(config, mapping)
     destination = old_config.endpoint_destination_id

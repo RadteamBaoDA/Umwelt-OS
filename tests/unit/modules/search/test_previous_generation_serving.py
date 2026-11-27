@@ -225,3 +225,64 @@ async def test_removed_old_provider_is_denied(monkeypatch: pytest.MonkeyPatch) -
     _, mode, warnings = await _run(_generation(provider_id="gone"))
     assert mode == "lexical" and public.PREVIOUS_INDEX_DENIED_WARNING in warnings
     assert seen["calls"] == 0
+
+
+async def test_policy_denied_old_provider_is_keyword_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _config()
+    config.providers["old"] = config.providers["old"].model_copy(update={"policy_denied": True})
+    seen = _setup(monkeypatch, config)
+    _, mode, warnings = await _run(_generation())
+    assert mode == "lexical" and public.PREVIOUS_INDEX_DENIED_WARNING in warnings
+    assert seen["calls"] == 0
+
+
+async def test_consent_revoked_between_precheck_and_send_makes_no_gateway_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pre-check passes; the recheck inside the gateway sees revoked consent and denies."""
+    seen = _setup(monkeypatch, _config())
+    revoked = _config(consent=["dest-new"])
+    calls = {"n": 0}
+
+    async def configured(*_a: Any, **_k: Any) -> Any:
+        calls["n"] += 1
+        cfg = _config() if calls["n"] == 1 else revoked
+        policy = RequestPolicy(
+            workspace_id=_WS,
+            actor_user_id=1,
+            membership_revision=1,
+            gateway_identity=_ID,
+            embeddings_allowed=True,
+            permitted_destinations=frozenset({"dest-new"}),
+            embedding_destinations=frozenset(cfg.privacy.embedding_destinations),
+            configuration_revision=5,
+        )
+        return cfg, cfg.defaults.resolve("embedding"), policy
+
+    monkeypatch.setattr(public, "configured_embedding", configured)
+    _, mode, warnings = await _run(_generation())
+    assert mode == "lexical" and warnings == [public.FALLBACK_WARNING]
+    assert seen["calls"] == 0
+
+
+async def test_local_old_provider_maps_destination_unknown() -> None:
+    from modules.search.indexing import previous_generation_authority
+
+    config = _config()
+    config.providers["old"] = config.providers["old"].model_copy(update={"local": True})
+    _, mapping, _ = previous_generation_authority(_generation(), config, _policy_for(config))  # type: ignore[arg-type]
+    assert mapping.destination == "unknown"
+    _, remote, _ = previous_generation_authority(_generation(), _config(), _policy_for(_config()))  # type: ignore[arg-type]
+    assert remote.destination == "remote"
+
+
+def _policy_for(config: AIExecutionConfig) -> RequestPolicy:
+    return RequestPolicy(
+        workspace_id=_WS,
+        actor_user_id=1,
+        membership_revision=1,
+        gateway_identity=_ID,
+        embeddings_allowed=True,
+        embedding_destinations=frozenset(config.privacy.embedding_destinations),
+        configuration_revision=5,
+    )
