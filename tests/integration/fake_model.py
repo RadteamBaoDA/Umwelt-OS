@@ -84,6 +84,7 @@ async def models(_request: Request) -> Response:
             "data": [
                 {"id": MODEL, "object": "model", "created": 0, "owned_by": "fake"},
                 {"id": "fake-embed", "object": "model", "created": 0, "owned_by": "fake"},
+                {"id": "fake-embed-4096", "object": "model", "created": 0, "owned_by": "fake"},
             ],
         }
     )
@@ -93,12 +94,16 @@ async def embeddings(request: Request) -> Response:
     body = await request.json()
     inputs = body.get("input", [])
     inputs = [inputs] if isinstance(inputs, str) else inputs
+    model = str(body.get("model", "fake-embed"))
+    # "fake-embed-<N>" has native size N and honours the OpenAI `dimensions` parameter; others stay 8-dim.
+    suffix = model.rsplit("-", 1)[-1]
+    size = int(body.get("dimensions") or suffix) if suffix.isdigit() else 8
     return JSONResponse(
         {
             "object": "list",
-            "model": body.get("model", "fake-embed"),
+            "model": model,
             "data": [
-                {"object": "embedding", "index": i, "embedding": [0.1] * 8}
+                {"object": "embedding", "index": i, "embedding": [0.1] * size}
                 for i in range(len(inputs))
             ],
             "usage": {"prompt_tokens": 1, "total_tokens": 1},
