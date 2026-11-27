@@ -1,4 +1,19 @@
 <!-- scheduled-tasks-phase1-status:start -->
+## 2026-11-27 - Big real-data eval set, embedding sizes up to 4096, branch enhance/chat-datasource
+
+Eval set (snapshot `data/chat-eval-real/20261125T100512Z`, git-ignored): 386 questions = drafter matrix (every source x fitting category, new `ranking` category, 18 multi-source, 15 empty) plus 45 hand-authored edge cases (follow-up history, pinned source, VN day boundary, no-diacritic typos, mixed en/vi, unanswerable, unit wording, top-N). 30% held out by `sha1(id) % 10 < 3`; reports carry `by_split`. Every gold comes from SQL on the frozen DB.
+
+Results (embedding qwen/qwen3-embedding-8b at 4096 dims, bit tier):
+- hybrid `runs/report-20261127T083901Z.json`: 379/386 (98.2%); dev 267/273, holdout 112/113; scope leaks 0; no key values in report or log.
+- tool `runs/report-20261126T222008Z.json`: 371/386, measured before the last two fix rounds.
+- The 7 hybrid misses look like model variance (unasked date filters, derived figures, wrong SQL grouping); they are not SQL-verified.
+
+Product changes: chat grounding (identifier/ID skips, tool-arg dates, row sum/mean, bounded domain regex), `rank_by`/`rank_order` with observation-value fallback when no record text carries the label, allowlisted one-line SQL errors with column hints, tool description notes (600-char `content_excerpt`, no unasked date range).
+
+Embedding sizes: `ModelMapping.requested_dimensions` (Matryoshka `dimensions`); probe offers verified reduced sizes; HNSW tiers `vector` <= 2000, `halfvec` 2001-4000, `bit` (Hamming on `binary_quantize`, 2000 candidates, exact cosine rerank) 4001-4096; Settings size picker with re-index confirm; previous active generation keeps serving while a new one builds (migration 0030); generation identity hashes only the embedding space. Deploy needs one full re-index (docs/operations.md). Security review lows L1-L4 handled in 647d5579.
+
+Verified: unit suites for chat/search/agents/gateway; Settings Vitest 95/95; EXPLAIN on pgvector 0.8.6 with 3000-dim rows uses the `halfvec` HNSW index; the bit-tier query is index-servable and, with `hnsw.iterative_scan = relaxed_order`, returns the full 2000 candidates (the planner picks a seq scan on a 12k-row table). Not done: browser check of the Settings picker (needs a provider that honours `dimensions`), tool-leg rerun.
+
 ## 2026-11-24 (evening) - Real-data chat eval pipeline, branch enhance/chat-datasource
 
 The owner chose to collect 7 days of public-source data, keyless providers only. The pipeline:
