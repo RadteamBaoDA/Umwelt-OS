@@ -33,7 +33,7 @@ const row = (id: string, over: Partial<BuiltinSource> = {}): BuiltinSource => ({
   data_shapes: ['news'],
   ...over,
 });
-const wrap = (onAddConnector?: () => void, onBuildDashboard?: () => void) =>
+const wrap = (onAddConnector?: () => void, onBuildDashboard?: () => void, onSourceIdsChange?: (ids: string[]) => void) =>
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <NextIntlClientProvider locale="en-US" messages={{ sources: getCatalog('en-us', 'sources') }}>
@@ -42,6 +42,7 @@ const wrap = (onAddConnector?: () => void, onBuildDashboard?: () => void) =>
           onChanged={() => undefined}
           onAddConnector={onAddConnector}
           onBuildDashboard={onBuildDashboard}
+          onSourceIdsChange={onSourceIdsChange}
         />
       </NextIntlClientProvider>
     </QueryClientProvider>,
@@ -50,7 +51,9 @@ const checkbox = (name: string) => screen.findByRole('checkbox', { name: `Add ${
 /** Unchecks every row except the given built-in ids, so a run touches a known, ordered subset. */
 async function keepOnly(keep: string[]) {
   await checkbox('Label hn_top');
-  const boxes = (await screen.findAllByRole('checkbox')).filter((box) => box.getAttribute('aria-checked') === 'true');
+  const boxes = (await screen.findAllByRole('checkbox')).filter(
+    (box) => box.getAttribute('aria-checked') === 'true' && (box.getAttribute('aria-label') ?? '').startsWith('Add '),
+  );
   for (const box of boxes) {
     const label = box.getAttribute('aria-label') ?? '';
     if (!keep.some((id) => label === `Add Label ${id}`)) await userEvent.click(box);
@@ -193,5 +196,71 @@ describe('StarterPackWizard', () => {
     wrap(onAddConnector);
     await userEvent.click(await screen.findByRole('button', { name: 'Add Gmail source' }));
     expect(onAddConnector).toHaveBeenCalled();
+  });
+
+  it('applies shared settings to every built-in', async () => {
+    api.listBuiltinSources.mockResolvedValue([
+      row('wwr_jobs', { applicable_options: ['max_items'] }),
+      row('itviec_jobs', { applicable_options: ['max_items'] }),
+      row('vietnamworks_jobs', { applicable_options: ['max_items'] }),
+    ]);
+    wrap();
+    await userEvent.click(await screen.findByRole('combobox', { name: 'Template' }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Jobs' }));
+    fireEvent.change(await screen.findByLabelText('Max items'), { target: { value: '50' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledTimes(3));
+    for (const call of api.enableBuiltinSource.mock.calls) expect(call[4]).toMatchObject({ max_items: 50 });
+  });
+
+  it('skips paused built-in and excludes it from gadget ids', async () => {
+    const onIds = vi.fn();
+    api.listBuiltinSources.mockResolvedValue([row('hn_top', { source_id: 's1', enabled: false }), row('bbc_world')]);
+    api.enableBuiltinSource.mockImplementation(async (provider: string) => row(provider, { source_id: `id-${provider}` }));
+    wrap(undefined, undefined, onIds);
+    await keepOnly(['bbc_world']);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(within(screen.getByTestId('starter-row-bbc_world')).getByText('Done')).toBeTruthy());
+    expect(api.enableBuiltinSource.mock.calls.map((call) => call[0])).toEqual(['bbc_world']);
+    const ids = onIds.mock.lastCall?.[0] as string[];
+    expect(ids).toContain('id-bbc_world');
+    expect(ids).not.toContain('s1');
+  });
+
+  it('includes already active built-in id', async () => {
+    const onIds = vi.fn();
+    api.listBuiltinSources.mockResolvedValue([row('hn_top', { source_id: 's2', enabled: true }), row('bbc_world')]);
+    wrap(undefined, undefined, onIds);
+    await keepOnly(['bbc_world']);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(within(screen.getByTestId('starter-row-bbc_world')).getByText('Done')).toBeTruthy());
+    expect(onIds.mock.lastCall?.[0]).toContain('s2');
+  });
+
+  it('custom mode lists every built-in', async () => {
+    wrap();
+    await userEvent.click(await screen.findByRole('combobox', { name: 'Template' }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Custom: pick sources' }));
+    for (const id of ['hn_top', 'lobsters', 'vn_stock', 'wwr_jobs', 'itviec_jobs', 'vietnamworks_jobs', 'bbc_world']) {
+      expect(await checkbox(`Label ${id}`)).toBeTruthy();
+    }
+    expect(screen.queryByRole('checkbox', { name: 'Add arXiv papers' })).toBeNull();
+    expect(screen.queryByTestId('starter-linkedin-guide')).toBeNull();
+  });
+
+  it('enables sequentially', async () => {
+    const resolvers: Array<() => void> = [];
+    api.enableBuiltinSource.mockImplementation(
+      (provider: string) => new Promise<BuiltinSource>((resolve) => resolvers.push(() => resolve(row(provider)))),
+    );
+    wrap();
+    await keepOnly(['hn_top', 'bbc_world']);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(api.enableBuiltinSource).toHaveBeenCalledTimes(1);
+    resolvers[0]();
+    await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledTimes(2));
+    resolvers[1]();
   });
 });
