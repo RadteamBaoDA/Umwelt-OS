@@ -342,10 +342,20 @@ function useActivateCreatedGroup(
 }
 
 /** Starter-pack wizard whose runs refresh every source-backed query so first-run state and gadgets update. */
-function ConnectedStarterWizard({ onClose, onBuildDashboard }: { onClose: () => void; onBuildDashboard: () => void }) {
+function ConnectedStarterWizard({
+  onClose,
+  onBuildDashboard,
+  targetDashboard,
+}: {
+  onClose: () => void;
+  onBuildDashboard: () => void;
+  /** Active dashboard the gadget step may append to; omitted when there is none, which leaves new-dashboard mode only. */
+  targetDashboard?: { id: string; revision: number };
+}) {
   const queryClient = useQueryClient();
   return (
     <StarterPackWizard
+      targetDashboard={targetDashboard}
       onClose={onClose}
       onChanged={() => {
         void queryClient.invalidateQueries({ queryKey: sourceKeys.list });
@@ -600,6 +610,7 @@ function DashboardOverlays({ data, session, crud, intents, ui, layoutOperationPe
       />
       {starterOpen && (
         <ConnectedStarterWizard
+          targetDashboard={activeDashboard ? { id: activeDashboard.id, revision: activeDashboard.revision } : undefined}
           onClose={() => setStarterOpen(false)}
           onBuildDashboard={() => {
             setStarterOpen(false);

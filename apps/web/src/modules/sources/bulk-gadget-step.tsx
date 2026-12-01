@@ -1,0 +1,309 @@
+'use client';
+
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useTranslations } from 'next-intl';
+import { useState } from 'react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Label } from '@/components/ui/label';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { ApiError } from '@/core/api';
+import { useWorkspaceSession } from '@/core/app-shell/workspace-shell';
+import { templateName } from '@/core/renderer-labels';
+import {
+  applyDashboardPreset,
+  dashboardKeys,
+  previewDashboardPreset,
+  type PresetPreview,
+  type PresetPreviewRequest,
+} from '@/modules/dashboard/public-api';
+
+/** The dashboard the gadgets can be appended to: its id and the revision the apply must still match. */
+type BulkGadgetTarget = { id: string; revision: number };
+/** Where the preview lands: the active dashboard (append) or a brand-new one (create). */
+type GadgetTarget = 'current' | 'new';
+/** Why a preview or apply failed, each with its own message on the step. */
+type GadgetFailure = 'changed' | 'limit' | 'failed';
+/** Message key per failure class; literal keys so the catalog usage stays visible to the key checks. */
+const FAILURE_KEY = {
+  changed: 'starter.gadgetsChanged',
+  limit: 'starter.gadgetsLimit',
+  failed: 'starter.gadgetsFailed',
+} as const;
+/**
+ * A preview the owner can apply. The request is kept verbatim so Apply sends the same ids and target the fingerprint covers;
+ * `revision` is the target's revision at preview time (null for a new dashboard).
+ */
+type GadgetPlan = { preview: PresetPreview; request: PresetPreviewRequest; mode: 'create' | 'append'; revision: number | null };
+
+/**
+ * Maps a preview or apply failure to the step's message. A 409 `preview_changed` means the fingerprint is stale (preview again);
+ * a 409 `instance_limit` or any 422 means the dashboard cannot take more gadgets, so Apply stays disabled; anything else is
+ * a generic failure.
+ *
+ * @param error The thrown value from the API call.
+ * @returns The failure class shown to the owner.
+ */
+function gadgetFailure(error: unknown): GadgetFailure {
+  if (!(error instanceof ApiError)) return 'failed';
+  if (error.status === 409 && error.code === 'preview_changed') return 'changed';
+  if ((error.status === 409 && error.code === 'instance_limit') || error.status === 422) return 'limit';
+  return 'failed';
+}
+
+/**
+ * Preview/apply state of the gadget step: the current plan, the last failure, and the two mutations. The preview targets
+ * the active dashboard only in append mode; a new dashboard is requested with a null target. Apply sends the plan's own
+ * request, fingerprint and revision. A stale fingerprint (`changed`) drops the plan so Apply cannot resend it; on success
+ * the dashboard queries are refreshed and the dashboard id is reported.
+ *
+ * @param sourceIds Collected source ids the gadgets are built from.
+ * @param target Which dashboard the owner chose.
+ * @param targetDashboard The active dashboard, when the wizard was opened from one.
+ * @param onApplied Called with the id of the dashboard the gadgets were applied to.
+ * @returns The plan, failure, applied flag, the preview/apply mutations and a `discardPlan` reset.
+ */
+function useGadgetMutations(
+  sourceIds: string[],
+  target: GadgetTarget,
+  targetDashboard: BulkGadgetTarget | undefined,
+  onApplied: (dashboardId: string) => void,
+) {
+  const { csrfToken } = useWorkspaceSession();
+  const queryClient = useQueryClient();
+  const [plan, setPlan] = useState<GadgetPlan | null>(null);
+  const [failure, setFailure] = useState<GadgetFailure | null>(null);
+  const [applied, setApplied] = useState(false);
+  const mode: GadgetPlan['mode'] = target === 'current' && targetDashboard ? 'append' : 'create';
+
+  const previewMutation = useMutation({
+    mutationFn: async () => {
+      const request: PresetPreviewRequest = {
+        auto_source_ids: sourceIds,
+        target_dashboard_id: mode === 'append' ? (targetDashboard?.id ?? null) : null,
+      };
+      const preview = await previewDashboardPreset('auto', request, csrfToken);
+      return { preview, request, mode, revision: mode === 'append' ? (targetDashboard?.revision ?? null) : null };
+    },
+    onSuccess: (next) => {
+      setPlan(next);
+      setFailure(null);
+    },
+    onError: (error) => {
+      setPlan(null);
+      setFailure(gadgetFailure(error));
+    },
+  });
+
+  const applyMutation = useMutation({
+    mutationFn: (current: GadgetPlan) =>
+      applyDashboardPreset(
+        'auto',
+        {
+          ...current.request,
+          preview_fingerprint: current.preview.preview_fingerprint,
+          mode: current.mode,
+          name: current.mode === 'create' ? current.preview.name : null,
+          expected_revision: current.revision,
+        },
+        csrfToken,
+      ),
+    onSuccess: (dashboard) => {
+      void queryClient.invalidateQueries({ queryKey: dashboardKeys.all });
+      void queryClient.invalidateQueries({ queryKey: dashboardKeys.detail(dashboard.id) });
+      setApplied(true);
+      setPlan(null);
+      onApplied(dashboard.id);
+    },
+    onError: (error) => {
+      const kind = gadgetFailure(error);
+      // A stale fingerprint can never succeed again, so the plan goes and the owner must preview again.
+      if (kind === 'changed') setPlan(null);
+      setFailure(kind);
+    },
+  });
+
+  /** Drops the plan and any failure, e.g. when the owner switches target so the old fingerprint is not applied. */
+  const discardPlan = () => {
+    setPlan(null);
+    setFailure(null);
+  };
+  return { plan, failure, applied, previewMutation, applyMutation, discardPlan };
+}
+
+/**
+ * Radio pair choosing the gadget target. Only rendered when the wizard knows the active dashboard; switching target
+ * calls `onChange` so the caller can drop a plan made for the other target.
+ *
+ * @param props.target Currently selected target.
+ * @param props.onChange Called with the newly selected target.
+ */
+function GadgetTargetChoice({ target, onChange }: { target: GadgetTarget; onChange: (next: GadgetTarget) => void }) {
+  const t = useTranslations('sources');
+  return (
+    <div className="flex flex-col gap-2">
+      <span className="text-sm font-semibold text-muted-foreground">{t('starter.gadgetsTarget')}</span>
+      <RadioGroup value={target} onValueChange={(next) => onChange(next as GadgetTarget)}>
+        <div className="flex items-center gap-2">
+          <RadioGroupItem id="bulk-gadgets-current" value="current" />
+          <Label htmlFor="bulk-gadgets-current">{t('starter.gadgetsCurrent')}</Label>
+        </div>
+        <div className="flex items-center gap-2">
+          <RadioGroupItem id="bulk-gadgets-new" value="new" />
+          <Label htmlFor="bulk-gadgets-new">{t('starter.gadgetsNew')}</Label>
+        </div>
+      </RadioGroup>
+    </div>
+  );
+}
+
+/**
+ * Rows of a previewed plan: one per slot with its template name, source count and warnings, then notes for an empty plan
+ * and for source ids the server could not place in any slot.
+ *
+ * @param props.plan The previewed plan to list.
+ */
+function GadgetSlotList({ plan }: { plan: GadgetPlan }) {
+  const t = useTranslations('sources');
+  const tg = useTranslations('gadgetSettings');
+  const slots = plan.preview.slots;
+  const unplaced = plan.preview.unplaced_source_ids.length;
+  return (
+    <>
+      <ul className="m-0 flex list-none flex-col gap-2 p-0" data-testid="bulk-gadget-slots">
+        {slots.map((slot) => (
+          <li key={slot.slot_id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3">
+            <span className="font-medium">{templateName(slot.renderer, tg)}</span>
+            <span className="flex items-center gap-2 text-sm">
+              <Badge variant="secondary">{t('starter.gadgetsSlotSources', { count: slot.source_ids.length })}</Badge>
+              {slot.warnings.length > 0 && (
+                <small className="text-muted-foreground">{t('starter.gadgetsWarnings', { count: slot.warnings.length })}</small>
+              )}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {slots.length === 0 && <p className="m-0 text-sm text-muted-foreground">{t('starter.gadgetsNone')}</p>}
+      {unplaced > 0 && (
+        <p className="m-0 text-sm text-muted-foreground" role="status">
+          {t('starter.gadgetsUnplaced', { count: unplaced })}
+        </p>
+      )}
+    </>
+  );
+}
+
+/**
+ * Preview and apply controls with the previewed plan under them: one row per slot with its source count and warnings,
+ * the unplaced count, and the Apply button. Apply stays disabled for an empty plan, after an instance-limit failure, or
+ * while the apply request is in flight.
+ *
+ * @param props.plan Previewed plan, or null before a successful preview.
+ * @param props.failure Last failure class, shown above the actions.
+ * @param props.previewPending Whether a preview request is in flight.
+ * @param props.applyPending Whether an apply request is in flight.
+ * @param props.onPreview Requests (or re-requests) the preview.
+ * @param props.onApply Applies the given plan.
+ */
+function GadgetPlanPanel({
+  plan,
+  failure,
+  previewPending,
+  applyPending,
+  onPreview,
+  onApply,
+}: {
+  plan: GadgetPlan | null;
+  failure: GadgetFailure | null;
+  previewPending: boolean;
+  applyPending: boolean;
+  onPreview: () => void;
+  onApply: (plan: GadgetPlan) => void;
+}) {
+  const t = useTranslations('sources');
+  const applyDisabled = !plan || plan.preview.slots.length === 0 || failure === 'limit' || applyPending;
+  return (
+    <>
+      <div>
+        <Button type="button" variant="outline" disabled={previewPending} onClick={onPreview}>
+          {failure === 'changed' ? t('starter.gadgetsRepreview') : t('starter.gadgetsPreview')}
+        </Button>
+      </div>
+      {failure && (
+        <p className="m-0 text-sm text-destructive" role="alert">
+          {t(FAILURE_KEY[failure])}
+        </p>
+      )}
+      {plan && <GadgetSlotList plan={plan} />}
+      {plan && (
+        <div>
+          <Button type="button" disabled={applyDisabled} onClick={() => onApply(plan)}>
+            {t('starter.gadgetsApply')}
+          </Button>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Props of {@link BulkGadgetStep}. */
+export interface BulkGadgetStepProps {
+  /** Source ids collected by the run (created rows plus active sources the owner already had). */
+  sourceIds: string[];
+  /** Active dashboard; when given the owner can append to it, otherwise only a new dashboard is offered. */
+  targetDashboard?: BulkGadgetTarget;
+  /** Called after the gadgets are applied, with the dashboard they were applied to. */
+  onApplied: (dashboardId: string) => void;
+}
+
+/**
+ * Last step of the bulk-add wizard: optionally turns the collected source ids into gadgets. The owner picks a target
+ * (append to the active dashboard or create a new one), previews the auto-grouped plan, and applies it against that
+ * fingerprint. The step is presentation over `useGadgetMutations`; the wizard only mounts it when the run left at least
+ * one source.
+ *
+ * @param props See {@link BulkGadgetStepProps}.
+ */
+export function BulkGadgetStep({ sourceIds, targetDashboard, onApplied }: BulkGadgetStepProps) {
+  const t = useTranslations('sources');
+  const [create, setCreate] = useState(true);
+  const [target, setTarget] = useState<GadgetTarget>(targetDashboard ? 'current' : 'new');
+  const { plan, failure, applied, previewMutation, applyMutation, discardPlan } = useGadgetMutations(
+    sourceIds,
+    target,
+    targetDashboard,
+    onApplied,
+  );
+
+  return (
+    <section className="flex flex-col gap-4" aria-label={t('step.starterGadgets')}>
+      <div className="flex items-center gap-2">
+        <Checkbox id="bulk-gadgets-create" checked={create} onCheckedChange={(next) => setCreate(next === true)} />
+        <Label htmlFor="bulk-gadgets-create">{t('starter.gadgetsCreate')}</Label>
+      </div>
+      {create && !applied && (
+        <>
+          {targetDashboard && (
+            <GadgetTargetChoice
+              target={target}
+              onChange={(next) => {
+                setTarget(next);
+                discardPlan();
+              }}
+            />
+          )}
+          <GadgetPlanPanel
+            plan={plan}
+            failure={failure}
+            previewPending={previewMutation.isPending}
+            applyPending={applyMutation.isPending}
+            onPreview={() => previewMutation.mutate()}
+            onApply={(next) => applyMutation.mutate(next)}
+          />
+        </>
+      )}
+      {applied && <p role="status">{t('starter.gadgetsApplied')}</p>}
+    </section>
+  );
+}

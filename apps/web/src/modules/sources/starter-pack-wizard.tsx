@@ -25,6 +25,7 @@ import {
   type Source,
 } from './api';
 import { builtinEnableErrorKey } from './builtin-sources';
+import { BulkGadgetStep } from './bulk-gadget-step';
 import { hasSharedSettings, SharedSettingsFields } from './shared-settings-fields';
 import { WizardShell } from './source-wizard';
 import {
@@ -538,7 +539,7 @@ function useTemplateChoice(packs: ChoosePack[], builtinById: Map<string, Builtin
  *
  * @param deps Creation inputs (credentials, catalog, row names and texts, shared settings) and the callback run after each run.
  * @param onSourceIdsChange Receives the collected source ids whenever they change.
- * @returns Statuses, frozen rows, the running flag, and the `begin` and `retry` actions.
+ * @returns Statuses, frozen rows, the running flag, the collected source ids, and the `begin` and `retry` actions.
  */
 function useStarterRun(
   deps: Pick<RunDeps, 'csrfToken' | 'builtinById' | 'catalog' | 'sharedFor' | 'nameOf' | 'textOf'> & { onChanged: () => void },
@@ -593,7 +594,7 @@ function useStarterRun(
    * @param targets Failed rows to create again.
    */
   const retry = (targets: PackItem[]) => void run(targets);
-  return { statuses, runItems, running, begin, retry };
+  return { statuses, runItems, running, sourceIds, begin, retry };
 }
 
 /** The three queries behind the wizard: server built-ins, the owner's existing sources, and the connector catalog (cached 5 min, used for interval floors). */
@@ -746,6 +747,22 @@ function sharedForRow(mode: string, shared: SharedSettings, item: PackItem): Sha
   return { ...packDefaults, ...ownerSet } as SharedSettings;
 }
 
+/**
+ * Step rail of the starter wizard: choose and create always, the gadget step only when the run left sources to build from.
+ *
+ * @param t Sources-namespace translator used for the step titles.
+ * @param ready Whether the choose step has a valid selection.
+ * @param showGadgets Whether the gadget step is offered after the progress step.
+ * @returns Step definitions in display order.
+ */
+function starterSteps(t: ReturnType<typeof useTranslations<'sources'>>, ready: boolean, showGadgets: boolean) {
+  return [
+    { id: 'choose', title: t('step.starterChoose'), valid: ready },
+    { id: 'create', title: t('step.starterCreate'), valid: true },
+    ...(showGadgets ? [{ id: 'gadgets', title: t('step.starterGadgets'), valid: true }] : []),
+  ];
+}
+
 /** Starter packs with built-ins the server does not list removed; packs left with no items survive only when they carry a guide card. */
 function visiblePacks(builtinById: Map<string, BuiltinSource>) {
   return STARTER_PACKS.map((pack) => ({
@@ -755,7 +772,8 @@ function visiblePacks(builtinById: Map<string, BuiltinSource>) {
 }
 
 /**
- * Two-step starter-pack dialog: choose ready-made sources grouped by pack, then create them one at a time.
+ * Starter-pack dialog: choose ready-made sources grouped by pack, create them one at a time, then (when the run left at
+ * least one source) optionally turn them into gadgets with {@link BulkGadgetStep}.
  * Everything is preselected except sources the owner already has (built-ins with a source, scoped sources matched by
  * provider and default name). Built-ins the server does not list are hidden. Creation is sequential and continues after a
  * failure; failed rows can be retried without touching rows that succeeded. Built-ins use the idempotent enable route
@@ -766,6 +784,7 @@ function visiblePacks(builtinById: Map<string, BuiltinSource>) {
  * rows; the gadget step consumes them.
  * `onAddConnector` opens the generic connector wizard for the LinkedIn-via-Gmail guide card. `onBuildDashboard`, when given,
  * adds a primary "Build my dashboard" action to the finished run (at least one source created or present).
+ * `targetDashboard` is the dashboard the gadget step may append to; without it the gadget step only creates a new one.
  */
 export function StarterPackWizard({
   onClose,
@@ -773,12 +792,14 @@ export function StarterPackWizard({
   onAddConnector,
   onBuildDashboard,
   onSourceIdsChange,
+  targetDashboard,
 }: {
   onClose: () => void;
   onChanged: () => void;
   onAddConnector?: () => void;
   onBuildDashboard?: () => void;
   onSourceIdsChange?: (ids: string[]) => void;
+  targetDashboard?: { id: string; revision: number };
 }) {
   const t = useTranslations('sources');
   const { csrfToken } = useWorkspaceSession();
@@ -797,7 +818,7 @@ export function StarterPackWizard({
   const packs = visiblePacks(builtinById);
   const { mode, shared, setShared, shownPacks, templateOptions, chooseMode } = useTemplateChoice(packs, builtinById);
   const sharedFor = (item: PackItem) => sharedForRow(mode, shared, item);
-  const { statuses, runItems, running, begin, retry } = useStarterRun(
+  const { statuses, runItems, running, sourceIds, begin, retry } = useStarterRun(
     { csrfToken, builtinById, catalog: catalog.data ?? [], sharedFor, nameOf, textOf, onChanged },
     onSourceIdsChange,
   );
@@ -819,10 +840,8 @@ export function StarterPackWizard({
     return true;
   }
 
-  const steps = [
-    { id: 'choose', title: t('step.starterChoose'), valid: ready },
-    { id: 'create', title: t('step.starterCreate'), valid: true },
-  ];
+  // The gadget step (index 2) is offered only once a run has finished with at least one source to build gadgets from.
+  const steps = starterSteps(t, ready, !running && sourceIds.length > 0);
 
   return (
     <WizardShell
@@ -866,6 +885,9 @@ export function StarterPackWizard({
           onRetry={retry}
           onBuildDashboard={onBuildDashboard}
         />
+      )}
+      {index === 2 && steps.length > 2 && (
+        <BulkGadgetStep sourceIds={sourceIds} targetDashboard={targetDashboard} onApplied={() => onChanged()} />
       )}
     </WizardShell>
   );

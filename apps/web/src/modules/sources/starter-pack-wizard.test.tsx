@@ -304,4 +304,25 @@ describe('StarterPackWizard', () => {
       expect(call[4]).toMatchObject({ max_items: 20, schedule_interval_minutes: 60 });
     }
   });
+
+  it('offers the gadget step after a run that created a source', async () => {
+    wrap();
+    await keepOnly(['hn_top']);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(within(screen.getByTestId('starter-row-hn_top')).getByText('Done')).toBeTruthy());
+    await userEvent.click(await screen.findByRole('button', { name: 'Next' }));
+    expect(await screen.findByRole('checkbox', { name: 'Create gadgets' })).toBeTruthy();
+  });
+
+  it('hides the gadget step when no source succeeded', async () => {
+    // Only the failing row exists; the shared fixture's active built-in would otherwise supply a source id.
+    api.listBuiltinSources.mockResolvedValue([row('hn_top')]);
+    api.enableBuiltinSource.mockRejectedValue(new ApiError(500, 'boom'));
+    wrap();
+    await keepOnly(['hn_top']);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(screen.getByTestId('starter-row-hn_top').textContent).toContain('Failed'));
+    expect(screen.queryByRole('button', { name: 'Next' })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: 'Create gadgets' })).toBeNull();
+  });
 });
