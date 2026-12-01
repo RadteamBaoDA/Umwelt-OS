@@ -14605,6 +14605,8 @@ export interface components {
          * @description Validate preset apply intent; replace and append require an explicit target and current revision.
          */
         PresetApplyRequest: {
+            /** Auto Source Ids */
+            auto_source_ids?: string[];
             /** Expected Revision */
             expected_revision?: number | null;
             /**
@@ -14683,12 +14685,19 @@ export interface components {
             target_revision: number | null;
             /** Template Version */
             template_version: number;
+            /** Unplaced Source Ids */
+            unplaced_source_ids?: string[];
         };
         /**
          * PresetPreviewRequest
          * @description Describe an owner-selected source mapping and optional preview target.
+         *
+         *     ``auto_source_ids`` is the only source input of the ``auto`` preset and cannot be combined with
+         *     ``slot_sources``; static presets reject it. Both rules are enforced in ``_presets._resolve_preset``.
          */
         PresetPreviewRequest: {
+            /** Auto Source Ids */
+            auto_source_ids?: string[];
             /** Slot Sources */
             slot_sources?: {
                 [key: string]: string[];

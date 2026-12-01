@@ -1,12 +1,17 @@
 """Auto slot builder: groups sources into deterministic preset slots by data shape."""
 
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 
-from modules.dashboard import gadgets
-from modules.dashboard.gadgets import AutoSource, build_auto_preset
+from modules.dashboard import _presets, gadgets
+from modules.dashboard.gadgets import AUTO_PRESET_ID, AutoSource, build_auto_preset
+from modules.dashboard.schemas import PresetPreviewRequest
 
 SHAPES_BY_PROVIDER: Mapping[str, frozenset[str]] = {
     "bbc": frozenset({"news"}),
@@ -94,3 +99,98 @@ def test_more_than_16_slots_raises() -> None:
     sources = [_source(index + 1, "fx", f"FX {index}") for index in range(17)]
     with pytest.raises(ValueError, match="more than 16 gadgets"):
         build_auto_preset(sources)
+
+
+def _row(index: int, provider: str, source_type: str, name: str) -> SimpleNamespace:
+    """Fake gadget source row carrying only the fields the auto resolver and preview read."""
+    return SimpleNamespace(
+        id=UUID(int=index),
+        provider=provider,
+        type=source_type,
+        name=name,
+        status="active",
+        generation=1,
+        local_only=False,
+    )
+
+
+def _fake_source_states(rows: list[SimpleNamespace]) -> Callable[..., Awaitable[dict[UUID, Any]]]:
+    """Return a stand-in for ``_source_states`` that answers only for the given rows."""
+    by_id = {row.id: row for row in rows}
+
+    async def fake(
+        session: object, source_ids: Sequence[UUID], *, scope: object, multi_workspace_enabled: bool
+    ) -> dict[UUID, Any]:
+        return {source_id: by_id[source_id] for source_id in source_ids if source_id in by_id}
+
+    return fake
+
+
+@pytest.fixture
+def _admit_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip scope admission; the preview under test reads no database state of its own."""
+    monkeypatch.setattr(_presets, "_admit", AsyncMock(return_value=None))
+
+
+def test_preview_request_rejects_duplicate_auto_ids() -> None:
+    """Repeated auto source ids are rejected at the request boundary, like duplicate slot sources."""
+    with pytest.raises(ValidationError):
+        PresetPreviewRequest(auto_source_ids=[UUID(int=1), UUID(int=1)])
+
+
+async def test_resolve_auto_rejects_slot_sources(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The auto preset takes its sources only from auto_source_ids, never from slot_sources."""
+    monkeypatch.setattr(_presets, "_source_states", _fake_source_states([]))
+    payload = PresetPreviewRequest(
+        auto_source_ids=[UUID(int=1)], slot_sources={"news_feed_news_1": [UUID(int=1)]}
+    )
+    with pytest.raises(ValueError):
+        await _presets._resolve_preset(
+            AsyncMock(), AUTO_PRESET_ID, payload, scope=None, multi_workspace_enabled=False
+        )
+
+
+async def test_resolve_static_rejects_auto_ids() -> None:
+    """A static preset id combined with auto_source_ids is a ValueError, not a silent ignore."""
+    payload = PresetPreviewRequest(auto_source_ids=[UUID(int=1)])
+    with pytest.raises(ValueError):
+        await _presets._resolve_preset(
+            AsyncMock(), "technology", payload, scope=None, multi_workspace_enabled=False
+        )
+
+
+async def test_auto_preview_fingerprint_stable_and_lists_unplaced(
+    monkeypatch: pytest.MonkeyPatch, _admit_noop: None
+) -> None:
+    """Input order does not change the fingerprint, and an unknown or located-only id is unplaced."""
+    rows = [_row(1, "bbc", "rss", "BBC"), _row(2, "hn", "api", "HN"), _row(3, "usgs", "quake", "Q")]
+    monkeypatch.setattr(_presets, "_source_states", _fake_source_states(rows))
+    ids = [UUID(int=1), UUID(int=2), UUID(int=3), UUID(int=99)]
+    first = await _presets.preview_preset(
+        AsyncMock(),
+        AUTO_PRESET_ID,
+        PresetPreviewRequest(auto_source_ids=ids),
+        scope=None,
+        multi_workspace_enabled=False,
+    )
+    second = await _presets.preview_preset(
+        AsyncMock(),
+        AUTO_PRESET_ID,
+        PresetPreviewRequest(auto_source_ids=list(reversed(ids))),
+        scope=None,
+        multi_workspace_enabled=False,
+    )
+    assert first.preview_fingerprint == second.preview_fingerprint
+    assert UUID(int=99) in first.unplaced_source_ids
+    assert UUID(int=3) in first.unplaced_source_ids
+
+
+async def test_auto_preview_rejects_more_than_16_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Seventeen measurement sources would create seventeen gadgets, so resolution raises ValueError."""
+    rows = [_row(index + 1, "fx", "rate", f"FX {index}") for index in range(17)]
+    monkeypatch.setattr(_presets, "_source_states", _fake_source_states(rows))
+    payload = PresetPreviewRequest(auto_source_ids=[row.id for row in rows])
+    with pytest.raises(ValueError):
+        await _presets._resolve_preset(
+            AsyncMock(), AUTO_PRESET_ID, payload, scope=None, multi_workspace_enabled=False
+        )

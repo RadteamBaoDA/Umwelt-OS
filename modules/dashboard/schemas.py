@@ -402,19 +402,30 @@ class LayoutReplace(StrictConfiguration):
 
 
 class PresetPreviewRequest(StrictConfiguration):
-    """Describe an owner-selected source mapping and optional preview target."""
+    """Describe an owner-selected source mapping and optional preview target.
+
+    ``auto_source_ids`` is the only source input of the ``auto`` preset and cannot be combined with
+    ``slot_sources``; static presets reject it. Both rules are enforced in ``_presets._resolve_preset``.
+    """
 
     slot_sources: dict[str, Annotated[list[UUID], Field(max_length=32)]] = Field(
         default_factory=dict, max_length=16
     )
+    auto_source_ids: list[UUID] = Field(default_factory=list, max_length=64)
     target_dashboard_id: UUID | None = None
 
     @model_validator(mode="after")
     def ensure_unique_slot_sources(self) -> "PresetPreviewRequest":
-        """Reject duplicate source mappings so preset previews remain canonical and bounded."""
+        """Reject duplicate source mappings so preset previews remain canonical and bounded.
+
+        Checks each slot's ids and the auto id list for repeats. Raises ``ValueError``, which
+        pydantic reports as a 422 validation error.
+        """
         for slot_id, source_ids in self.slot_sources.items():
             if len(source_ids) != len(set(source_ids)):
                 raise ValueError(f"slot {slot_id} must contain distinct source IDs")
+        if len(self.auto_source_ids) != len(set(self.auto_source_ids)):
+            raise ValueError("auto_source_ids must contain distinct source IDs")
         return self
 
 
@@ -778,6 +789,7 @@ class PresetPreviewRead(StrictConfiguration):
     target_dashboard_id: UUID | None
     target_revision: Revision | None
     layouts: PresetLayoutsRead
+    unplaced_source_ids: list[UUID] = Field(default_factory=list)
     preview_fingerprint: str
 
 

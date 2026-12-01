@@ -768,10 +768,14 @@ def dashboard_preset(preset_id: str) -> DashboardPreset:
 
 
 def validate_preset_slot_sources(
-    preset_id: str, slot_sources: Mapping[str, Sequence[UUID]]
+    preset: DashboardPreset, slot_sources: Mapping[str, Sequence[UUID]]
 ) -> None:
-    """Reject unknown preset slots, sources on live map slots, and mappings above the per-slot ceiling."""
-    slots = {slot.slot_id: slot for slot in dashboard_preset(preset_id).slots}
+    """Reject unknown preset slots, sources on live map slots, and mappings above the per-slot ceiling.
+
+    Takes the resolved preset (static or the generated auto preset) rather than an id, so the
+    auto preset, which is not in the static catalog, can be validated too. Raises ``ValueError``.
+    """
+    slots = {slot.slot_id: slot for slot in preset.slots}
     if not set(slot_sources).issubset(slots):
         raise ValueError("slot_sources contains an unknown preset slot")
     for slot_id, source_ids in slot_sources.items():
