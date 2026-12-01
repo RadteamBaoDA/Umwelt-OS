@@ -175,6 +175,26 @@ describe('BulkGadgetStep', () => {
     expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
+  it('shows the limit message and disables Apply on a 409 definition_limit', async () => {
+    api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(409, 'Definition limit reached', { code: 'definition_limit' }));
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('This dashboard has reached its gadget limit. Remove gadgets or choose a new dashboard.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Preview again' })).toBeNull();
+  });
+
+  it('shows a generic failure and keeps Apply enabled on an unknown 409', async () => {
+    api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(409, 'Mystery', { code: 'mystery_conflict' }));
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('Could not create the gadgets. Try again.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(api.previewDashboardPreset).toHaveBeenCalledTimes(1);
+  });
+
   it('re-previews after 409 preview_changed', async () => {
     api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(409, 'preview_changed', { code: 'preview_changed' }));
     renderStep(['a', 'b']);

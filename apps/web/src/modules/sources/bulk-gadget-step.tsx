@@ -25,6 +25,10 @@ type BulkGadgetTarget = { id: string; revision: number };
 type GadgetTarget = 'current' | 'new';
 /** Why a preview or apply failed, each with its own message on the step. */
 type GadgetFailure = 'changed' | 'limit' | 'failed';
+/** 409 codes meaning the dashboard, group or definition is at a cap (create, append or both). */
+const LIMIT_CODES = new Set(['instance_limit', 'dashboard_limit', 'group_limit', 'definition_limit']);
+/** 409 codes meaning the plan is stale (preview, revision or source set changed since preview). */
+const CHANGED_CODES = new Set(['preview_changed', 'revision_conflict', 'source_changed']);
 /** Message key per failure class; literal keys so the catalog usage stays visible to the key checks. */
 const FAILURE_KEY = {
   changed: 'starter.gadgetsChanged',
@@ -58,17 +62,19 @@ function warningMessageKey(code: string): (typeof WARNING_KEY)[keyof typeof WARN
 }
 
 /**
- * Maps a preview or apply failure to the step's message. Only a 409 `instance_limit` means the dashboard is full, which
- * disables Apply. Every other 409 (`preview_changed`, or a stale `expected_revision` `revision_conflict`) drops the plan so
- * the owner previews again. The backend has no 422 cap code: a 422 is an invalid request and leaves Apply enabled.
+ * Maps a preview or apply failure to the step's message. Only the 409 capacity codes in `LIMIT_CODES` disable Apply,
+ * because the same plan cannot succeed until the owner frees space. Only the 409 staleness codes in `CHANGED_CODES`
+ * drop the plan so the owner previews again. Every other status or code, including 422 and `revision_exhausted`, is
+ * a generic failure that leaves Apply enabled.
  *
  * @param error The thrown value from the API call.
  * @returns The failure class shown to the owner.
  */
 function gadgetFailure(error: unknown): GadgetFailure {
-  if (!(error instanceof ApiError)) return 'failed';
-  if (error.status === 409 && error.code === 'instance_limit') return 'limit';
-  if (error.status === 409) return 'changed';
+  if (!(error instanceof ApiError) || error.status !== 409) return 'failed';
+  const code = error.code ?? '';
+  if (LIMIT_CODES.has(code)) return 'limit';
+  if (CHANGED_CODES.has(code)) return 'changed';
   return 'failed';
 }
 
