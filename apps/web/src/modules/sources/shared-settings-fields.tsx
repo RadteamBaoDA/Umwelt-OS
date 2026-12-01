@@ -40,6 +40,19 @@ function parseTerms(raw: string): string[] | undefined {
 }
 
 /**
+ * True when a numeric field holds text that is not an accepted value, so the input is flagged invalid. Blank text is not
+ * flagged: it means "use the server default".
+ *
+ * @param raw The text as typed.
+ * @param min Smallest accepted value (inclusive).
+ * @param max Largest accepted value (inclusive).
+ * @returns Whether the text is non-empty and outside the accepted values.
+ */
+function isOutOfRange(raw: string, min: number, max: number): boolean {
+  return raw.trim() !== '' && boundedInt(raw, min, max) === undefined;
+}
+
+/**
  * Parses an integer field. Blank, non-integer or out-of-range input yields undefined so the server default applies
  * instead of sending a value the server would reject.
  *
@@ -54,10 +67,51 @@ function boundedInt(raw: string, min: number, max: number): number | undefined {
 }
 
 /**
+ * Integer input for a shared field. It keeps the typed text locally so a partly typed value (a leading zero, an out-of-range
+ * number) stays visible, publishes the parsed value on each edit (undefined while invalid) and flags out-of-range text with
+ * `aria-invalid`. The text is seeded from `value` on mount only; the parent keys the block by template to reset it.
+ *
+ * @param props.id DOM id of the input, matched by its label.
+ * @param props.value Published value, used to seed the text.
+ * @param props.min Smallest accepted value (inclusive).
+ * @param props.max Largest accepted value (inclusive).
+ * @param props.onValue Receives the parsed value, undefined while the text is blank or out of range.
+ */
+function BoundedNumberInput({
+  id,
+  value,
+  min,
+  max,
+  onValue,
+}: {
+  id: string;
+  value: number | undefined;
+  min: number;
+  max: number;
+  onValue: (parsed: number | undefined) => void;
+}) {
+  const [text, setText] = useState(value?.toString() ?? '');
+  return (
+    <Input
+      id={id}
+      type="number"
+      min={min}
+      max={max}
+      value={text}
+      aria-invalid={isOutOfRange(text, min, max)}
+      onChange={(event) => {
+        setText(event.target.value);
+        onValue(boundedInt(event.target.value, min, max));
+      }}
+    />
+  );
+}
+
+/**
  * Shared-settings block of the bulk-add wizard: schedule interval, max items, include and exclude keywords, max age in
  * days, and the graph and RAG flags. Every field is optional and an unset field is left out of the create request.
- * Keyword fields keep their raw text locally so a trailing comma can be typed; the parsed terms are published on each
- * edit. The parent should key this component by template so a template switch also resets the typed keyword text.
+ * Keyword and numeric fields keep their raw text locally, so a partly typed value (a trailing comma, a leading zero, an
+ * out-of-range number) stays visible. The parsed value is published on each edit, undefined while the text is invalid. The parent should key this component by template so a template switch also resets the typed keyword text.
  *
  * @param value Current shared settings.
  * @param onChange Receives the complete next settings object on every field edit (never on mount).
@@ -93,13 +147,12 @@ export function SharedSettingsFields({ value, onChange }: { value: SharedSetting
         </div>
         <div className="field">
           <Label htmlFor="starter-shared-max-items">{t('starter.sharedMaxItems')}</Label>
-          <Input
+          <BoundedNumberInput
             id="starter-shared-max-items"
-            type="number"
+            value={value.max_items}
             min={1}
             max={100}
-            value={value.max_items ?? ''}
-            onChange={(event) => patch({ max_items: boundedInt(event.target.value, 1, 100) })}
+            onValue={(max_items) => patch({ max_items })}
           />
         </div>
         <div className="field">
@@ -126,13 +179,12 @@ export function SharedSettingsFields({ value, onChange }: { value: SharedSetting
         </div>
         <div className="field">
           <Label htmlFor="starter-shared-max-age">{t('starter.sharedMaxAge')}</Label>
-          <Input
+          <BoundedNumberInput
             id="starter-shared-max-age"
-            type="number"
+            value={value.max_age_days}
             min={1}
             max={365}
-            value={value.max_age_days ?? ''}
-            onChange={(event) => patch({ max_age_days: boundedInt(event.target.value, 1, 365) })}
+            onValue={(max_age_days) => patch({ max_age_days })}
           />
         </div>
       </div>

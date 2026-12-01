@@ -263,4 +263,45 @@ describe('StarterPackWizard', () => {
     await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledTimes(2));
     resolvers[1]();
   });
+  it('applies a shared interval over the scoped default interval of a row', async () => {
+    wrap();
+    await userEvent.click(await screen.findByRole('combobox', { name: 'Template' }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Weather' }));
+    await userEvent.click(await screen.findByRole('combobox', { name: 'Interval' }));
+    await userEvent.click(await screen.findByRole('option', { name: 'Every 30 min' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(api.createScopedSource).toHaveBeenCalledTimes(1));
+    expect(api.createScopedSource.mock.calls[0][0].configuration.schedule_interval_minutes).toBe(30);
+  });
+
+  it('gives each row in all mode its own pack shared defaults', async () => {
+    api.listBuiltinSources.mockResolvedValue([
+      row('hn_top'),
+      row('nvd', { applicable_options: ['max_items'] }),
+      row('cisa_kev', { applicable_options: ['max_items'] }),
+    ]);
+    wrap();
+    await keepOnly(['nvd', 'cisa_kev']);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledTimes(2));
+    for (const call of api.enableBuiltinSource.mock.calls) {
+      expect(call[4]).toMatchObject({ max_items: 50, schedule_interval_minutes: 60 });
+    }
+  });
+
+  it('overlays an owner-set shared field on each row pack defaults in all mode', async () => {
+    api.listBuiltinSources.mockResolvedValue([
+      row('hn_top'),
+      row('nvd', { applicable_options: ['max_items'] }),
+      row('cisa_kev', { applicable_options: ['max_items'] }),
+    ]);
+    wrap();
+    await keepOnly(['nvd', 'cisa_kev']);
+    fireEvent.change(await screen.findByLabelText('Max items'), { target: { value: '20' } });
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledTimes(2));
+    for (const call of api.enableBuiltinSource.mock.calls) {
+      expect(call[4]).toMatchObject({ max_items: 20, schedule_interval_minutes: 60 });
+    }
+  });
 });

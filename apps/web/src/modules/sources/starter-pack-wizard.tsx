@@ -91,7 +91,8 @@ interface CreateContext {
  * Built-ins use the idempotent enable route; the options are merged in this order, later keys winning: graph off and RAG on,
  * the shared settings the row lists in `applicable_options`, the item's own options with its edited text, then the custom
  * name (only when the built-in accepts one). Scoped items go through `createScopedSource`: the shared configuration is the
- * base and the item's own configuration wins over it. Graph and RAG never reach scoped items. Throws whatever the API
+ * base, a shared interval replaces the pack's default interval, and the item's own configuration wins over the rest.
+ * Graph and RAG never reach scoped items. Throws whatever the API
  * throws; the caller classifies it.
  */
 async function createStarterItem(
@@ -114,8 +115,18 @@ async function createStarterItem(
   }
   const entry = catalog.find((candidate) => candidate.provider_id === item.provider);
   const spec = scopedSpecFor(item, text, name, entry);
+  // scopedSpecFor always sets the pack's default interval, so a shared interval (already clamped to the floor) must replace
+  // it explicitly; the item's own configuration still wins over the other shared fields.
+  const sharedConfig = sharedScopedConfig(shared, entry);
   const created = await createScopedSource(
-    { ...spec, configuration: { ...sharedScopedConfig(shared, entry), ...spec.configuration } },
+    {
+      ...spec,
+      configuration: {
+        ...sharedConfig,
+        ...spec.configuration,
+        schedule_interval_minutes: sharedConfig.schedule_interval_minutes ?? spec.configuration.schedule_interval_minutes,
+      },
+    },
     csrfToken,
   );
   return created.id;
@@ -530,11 +541,11 @@ function useTemplateChoice(packs: ChoosePack[], builtinById: Map<string, Builtin
  * @returns Statuses, frozen rows, the running flag, and the `begin` and `retry` actions.
  */
 function useStarterRun(
-  deps: Pick<RunDeps, 'csrfToken' | 'builtinById' | 'catalog' | 'shared' | 'nameOf' | 'textOf'> & { onChanged: () => void },
+  deps: Pick<RunDeps, 'csrfToken' | 'builtinById' | 'catalog' | 'sharedFor' | 'nameOf' | 'textOf'> & { onChanged: () => void },
   onSourceIdsChange?: (ids: string[]) => void,
 ) {
   const queryClient = useQueryClient();
-  const { csrfToken, builtinById, catalog, shared, nameOf, textOf, onChanged } = deps;
+  const { csrfToken, builtinById, catalog, sharedFor, nameOf, textOf, onChanged } = deps;
   const [statuses, setStatuses] = useState<Record<string, RowStatus>>({});
   // Items frozen when creation starts: the refetched caches mark created items as added, which would otherwise drop their rows.
   const [runItems, setRunItems] = useState<PackItem[]>([]);
@@ -551,7 +562,7 @@ function useStarterRun(
       csrfToken,
       builtinById,
       catalog,
-      shared,
+      sharedFor,
       nameOf,
       textOf,
       setStatuses,
@@ -601,7 +612,8 @@ type RunDeps = {
   csrfToken: string;
   builtinById: Map<string, BuiltinSource>;
   catalog: ConnectorCatalogEntry[];
-  shared: SharedSettings;
+  /** Shared settings one row is created with (see `sharedForRow`). */
+  sharedFor: (item: PackItem) => SharedSettings;
   nameOf: (item: PackItem) => string;
   textOf: (item: PackItem) => string;
   setStatuses: Dispatch<SetStateAction<Record<string, RowStatus>>>;
@@ -615,7 +627,7 @@ type RunDeps = {
  * receiving the ids of the rows that ended `done`.
  */
 async function runStarterItems(targets: PackItem[], deps: RunDeps) {
-  const { csrfToken, builtinById, catalog, shared, nameOf, textOf, setStatuses, setRunning, onFinished } = deps;
+  const { csrfToken, builtinById, catalog, sharedFor, nameOf, textOf, setStatuses, setRunning, onFinished } = deps;
   const createdIds: string[] = [];
   setRunning(true);
   try {
@@ -626,7 +638,7 @@ async function runStarterItems(targets: PackItem[], deps: RunDeps) {
           csrfToken,
           builtinById,
           catalog,
-          shared,
+          shared: sharedFor(item),
           name: nameOf(item).trim(),
           text: textOf(item),
         });
@@ -717,6 +729,23 @@ function mergeIds(current: string[], more: string[]): string[] {
   return [...new Set([...current, ...more])];
 }
 
+/**
+ * Shared settings one row is created with. In all-packs mode each row starts from its own pack's template defaults and the
+ * owner's shared fields are laid over them; an owner field left unset (undefined) keeps the pack default. The other modes
+ * use the shared block as the template choice left it.
+ *
+ * @param mode Template picker value (`ALL_MODE`, `CUSTOM_MODE` or a pack id).
+ * @param shared Shared settings the owner sees in the form.
+ * @param item Row being created.
+ * @returns Settings to pass to `createStarterItem` for this row.
+ */
+function sharedForRow(mode: string, shared: SharedSettings, item: PackItem): SharedSettings {
+  if (mode !== ALL_MODE) return shared;
+  const packDefaults = STARTER_PACKS.find((pack) => pack.items.some((candidate) => candidate.id === item.id))?.shared ?? {};
+  const ownerSet = Object.fromEntries(Object.entries(shared).filter(([, value]) => value !== undefined));
+  return { ...packDefaults, ...ownerSet } as SharedSettings;
+}
+
 /** Starter packs with built-ins the server does not list removed; packs left with no items survive only when they carry a guide card. */
 function visiblePacks(builtinById: Map<string, BuiltinSource>) {
   return STARTER_PACKS.map((pack) => ({
@@ -767,8 +796,9 @@ export function StarterPackWizard({
   const loaded = builtins.isSuccess && existing.isSuccess;
   const packs = visiblePacks(builtinById);
   const { mode, shared, setShared, shownPacks, templateOptions, chooseMode } = useTemplateChoice(packs, builtinById);
+  const sharedFor = (item: PackItem) => sharedForRow(mode, shared, item);
   const { statuses, runItems, running, begin, retry } = useStarterRun(
-    { csrfToken, builtinById, catalog: catalog.data ?? [], shared, nameOf, textOf, onChanged },
+    { csrfToken, builtinById, catalog: catalog.data ?? [], sharedFor, nameOf, textOf, onChanged },
     onSourceIdsChange,
   );
   const picked = shownPacks.flatMap((pack) => pack.items).filter((item) => !isAdded(item) && !edits.unchecked.has(item.id));
