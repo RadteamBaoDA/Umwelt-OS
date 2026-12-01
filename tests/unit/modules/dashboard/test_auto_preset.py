@@ -19,6 +19,7 @@ SHAPES_BY_PROVIDER: Mapping[str, frozenset[str]] = {
     "nvd": frozenset({"event"}),
     "fx": frozenset({"measurement"}),
     "wb": frozenset({"measurement"}),
+    "wwr_jobs": frozenset({"job", "news"}),
 }
 
 
@@ -194,3 +195,31 @@ async def test_auto_preview_rejects_more_than_16_slots(monkeypatch: pytest.Monke
         await _presets._resolve_preset(
             AsyncMock(), AUTO_PRESET_ID, payload, scope=None, multi_workspace_enabled=False
         )
+
+
+def test_job_news_shape_routes_to_job_list() -> None:
+    """A source with shapes {job, news} routes to job_list, not news_feed (specific shapes first)."""
+    plan = build_auto_preset([_source(1, "wwr_jobs", "WWR")])
+    assert list(plan.slot_sources) == ["job_list_job_1"]
+
+
+async def test_resolve_auto_leaves_non_active_unplaced(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Paused sources are unplaced (not slotted), so apply never hits source_changed on them."""
+    paused = _row(2, "hn", "api", "HN")
+    paused.status = "paused"
+    rows = [_row(1, "bbc", "rss", "BBC"), paused]
+    monkeypatch.setattr(_presets, "_source_states", _fake_source_states(rows))
+    payload = PresetPreviewRequest(auto_source_ids=[UUID(int=1), UUID(int=2)])
+    _preset, slot_sources, unplaced = await _presets._resolve_preset(
+        AsyncMock(), AUTO_PRESET_ID, payload, scope=None, multi_workspace_enabled=False
+    )
+    assert unplaced == [UUID(int=2)]
+    assert [i for ids in slot_sources.values() for i in ids] == [UUID(int=1)]
+
+
+def test_too_many_slots_has_stable_code() -> None:
+    """The 16-gadget ceiling raises a ValueError carrying code too_many_auto_slots."""
+    sources = [_source(index + 1, "fx", f"FX {index}") for index in range(17)]
+    with pytest.raises(ValueError) as info:
+        build_auto_preset(sources)
+    assert getattr(info.value, "code", None) == "too_many_auto_slots"

@@ -347,7 +347,7 @@ async def _resolve_preset(
     Static presets come from the catalog with ``payload.slot_sources`` as the mapping; they reject
     ``auto_source_ids``. The ``auto`` preset is built per request from ``payload.auto_source_ids``:
     states are read in batches of 32 via ``_source_states``, and the mapping comes from
-    ``gadgets.build_auto_preset``. Ids with no readable state and located-only sources are unplaced,
+    ``gadgets.build_auto_preset``. Ids with no readable state, non-active sources and located-only sources are unplaced,
     sorted by ``str`` so the fingerprint does not depend on input order. Raises ``ValueError`` for
     mixed or missing inputs and for more than 16 gadgets; ``KeyError`` for an unknown static id.
     """
@@ -373,9 +373,12 @@ async def _resolve_preset(
     known = [
         gadgets.AutoSource(id=row.id, provider=row.provider, type=row.type, name=row.name)
         for row in states.values()
+        if row.status == "active"
     ]
     plan = gadgets.build_auto_preset(known)
-    missing = [source_id for source_id in ids if source_id not in states]
+    # Paused/archived/unreadable ids are unplaced: placing them would make apply fail source_changed.
+    placed = {source.id for source in known}
+    missing = [source_id for source_id in ids if source_id not in placed]
     return plan.preset, plan.slot_sources, sorted([*missing, *plan.unplaced], key=str)
 
 

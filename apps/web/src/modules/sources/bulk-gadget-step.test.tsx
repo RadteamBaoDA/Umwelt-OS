@@ -185,6 +185,38 @@ describe('BulkGadgetStep', () => {
     expect(screen.queryByRole('button', { name: 'Preview again' })).toBeNull();
   });
 
+  it('shows the dashboard-limit message and disables Apply on a 409 dashboard_limit', async () => {
+    api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(409, 'Too many dashboards', { code: 'dashboard_limit' }));
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText(/too many dashboards/i)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows the too-many-groups message on a 422 too_many_auto_slots preview', async () => {
+    api.previewDashboardPreset.mockRejectedValueOnce(new ApiError(422, 'too many', { code: 'too_many_auto_slots' }));
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByText('Too many gadget groups. Select fewer sources.')).toBeTruthy();
+  });
+
+  it('sends a localized dashboard name on create and the previewed revision on append', async () => {
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(api.applyDashboardPreset).toHaveBeenCalledTimes(1));
+    expect(api.applyDashboardPreset.mock.calls[0][1]).toMatchObject({ name: 'Quick add' });
+    cleanup();
+    api.applyDashboardPreset.mockClear();
+    api.previewDashboardPreset.mockResolvedValue(preview({ target_revision: 5 }));
+    renderStep(['a', 'b'], { id: 'd1', revision: 3 });
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(api.applyDashboardPreset).toHaveBeenCalledTimes(1));
+    expect(api.applyDashboardPreset.mock.calls[0][1]).toMatchObject({ mode: 'append', expected_revision: 5 });
+  });
+
   it('shows a generic failure and keeps Apply enabled on an unknown 409', async () => {
     api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(409, 'Mystery', { code: 'mystery_conflict' }));
     renderStep(['a', 'b']);

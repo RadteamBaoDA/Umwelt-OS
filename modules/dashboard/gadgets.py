@@ -886,9 +886,9 @@ _AUTO_MULTI_CHUNK = 32
 # Ordered shape routes: the first entry whose shape a source produces picks its gadget. Order decides
 # which renderer wins when a source declares several shapes, so keep the more specific shapes first.
 AUTO_ROUTES: tuple[tuple[DataShape, str], ...] = (
+    ("job", "job_list"),
     ("news", "news_feed"),
     ("event", "news_feed"),
-    ("job", "job_list"),
     ("messages", "telegram_feed"),
     ("media", "media_feed"),
     ("video", "media_feed"),
@@ -982,7 +982,8 @@ def build_auto_preset(sources: Sequence[AutoSource]) -> AutoPresetPlan:
 
     Each source takes the first ``AUTO_ROUTES`` shape it produces (per ``source_data_shapes``); sources with
     no routable shape go to ``unplaced``. Output is independent of input order. Slots follow route order,
-    then chunk number. Raises ``ValueError`` when more than ``MAX_AUTO_SLOTS`` gadgets would be created.
+    then chunk number. Raises ``GadgetConfigError`` (a ``ValueError``, code ``too_many_auto_slots``) when more than
+    ``MAX_AUTO_SLOTS`` gadgets would be created.
     """
     groups: dict[DataShape, list[AutoSource]] = {}
     unplaced: list[AutoSource] = []
@@ -1002,7 +1003,9 @@ def build_auto_preset(sources: Sequence[AutoSource]) -> AutoPresetPlan:
         slots.extend(group_slots)
         slot_sources.update(bindings)
     if len(slots) > MAX_AUTO_SLOTS:
-        raise ValueError("auto preset would create more than 16 gadgets")
+        raise GadgetConfigError(
+            "auto preset would create more than 16 gadgets", code="too_many_auto_slots"
+        )
     preset = DashboardPreset(AUTO_PRESET_ID, "Quick add", "purpose", tuple(slots))
     return AutoPresetPlan(
         preset=preset,

@@ -24,15 +24,17 @@ type BulkGadgetTarget = { id: string; revision: number };
 /** Where the preview lands: the active dashboard (append) or a brand-new one (create). */
 type GadgetTarget = 'current' | 'new';
 /** Why a preview or apply failed, each with its own message on the step. */
-type GadgetFailure = 'changed' | 'limit' | 'failed';
+type GadgetFailure = 'changed' | 'limit' | 'dashboardLimit' | 'tooManyGroups' | 'failed';
 /** 409 codes meaning the dashboard, group or definition is at a cap (create, append or both). */
-const LIMIT_CODES = new Set(['instance_limit', 'dashboard_limit', 'group_limit', 'definition_limit']);
+const LIMIT_CODES = new Set(['instance_limit', 'group_limit', 'definition_limit']);
 /** 409 codes meaning the plan is stale (preview, revision or source set changed since preview). */
 const CHANGED_CODES = new Set(['preview_changed', 'revision_conflict', 'source_changed']);
 /** Message key per failure class; literal keys so the catalog usage stays visible to the key checks. */
 const FAILURE_KEY = {
   changed: 'starter.gadgetsChanged',
   limit: 'starter.gadgetsLimit',
+  dashboardLimit: 'starter.gadgetsDashboardLimit',
+  tooManyGroups: 'starter.gadgetsTooManyGroups',
   failed: 'starter.gadgetsFailed',
 } as const;
 /**
@@ -65,14 +67,18 @@ function warningMessageKey(code: string): (typeof WARNING_KEY)[keyof typeof WARN
  * Maps a preview or apply failure to the step's message. Only the 409 capacity codes in `LIMIT_CODES` disable Apply,
  * because the same plan cannot succeed until the owner frees space. Only the 409 staleness codes in `CHANGED_CODES`
  * drop the plan so the owner previews again. Every other status or code, including 422 and `revision_exhausted`, is
- * a generic failure that leaves Apply enabled.
+ * a generic failure that leaves Apply enabled. `dashboard_limit` (too many dashboards) has its own `dashboardLimit` class
+ * and also disables Apply; the 422 `too_many_auto_slots` code maps to `tooManyGroups` (select fewer sources).
  *
  * @param error The thrown value from the API call.
  * @returns The failure class shown to the owner.
  */
 function gadgetFailure(error: unknown): GadgetFailure {
-  if (!(error instanceof ApiError) || error.status !== 409) return 'failed';
+  if (!(error instanceof ApiError)) return 'failed';
   const code = error.code ?? '';
+  if (error.status === 422 && code === 'too_many_auto_slots') return 'tooManyGroups';
+  if (error.status !== 409) return 'failed';
+  if (code === 'dashboard_limit') return 'dashboardLimit';
   if (LIMIT_CODES.has(code)) return 'limit';
   if (CHANGED_CODES.has(code)) return 'changed';
   return 'failed';
@@ -97,6 +103,7 @@ function useGadgetMutations(
   targetDashboard: BulkGadgetTarget | undefined,
   onApplied: (dashboardId: string) => void,
 ) {
+  const t = useTranslations('sources');
   const { csrfToken } = useWorkspaceSession();
   const queryClient = useQueryClient();
   const [plan, setPlan] = useState<GadgetPlan | null>(null);
@@ -131,8 +138,9 @@ function useGadgetMutations(
           ...current.request,
           preview_fingerprint: current.preview.preview_fingerprint,
           mode: current.mode,
-          name: current.mode === 'create' ? current.preview.name : null,
-          expected_revision: current.revision,
+          name: current.mode === 'create' ? t('starter.gadgetsDashboardName') : null,
+          // The revision the server fingerprinted; the cached prop is only a fallback for older previews.
+          expected_revision: current.mode === 'append' ? (current.preview.target_revision ?? current.revision) : current.revision,
         },
         csrfToken,
       ),
@@ -258,7 +266,7 @@ function GadgetPlanPanel({
   onApply: (plan: GadgetPlan) => void;
 }) {
   const t = useTranslations('sources');
-  const applyDisabled = !plan || plan.preview.slots.length === 0 || failure === 'limit' || applyPending;
+  const applyDisabled = !plan || plan.preview.slots.length === 0 || failure === 'limit' || failure === 'dashboardLimit' || applyPending;
   return (
     <>
       <div>
