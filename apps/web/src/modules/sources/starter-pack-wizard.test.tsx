@@ -16,6 +16,14 @@ const api = vi.hoisted(() => ({
   createScopedSource: vi.fn(),
 }));
 vi.mock('./api', async (original) => ({ ...(await original<typeof import('./api')>()), ...api }));
+const dashboardApi = vi.hoisted(() => ({
+  previewDashboardPreset: vi.fn(),
+  applyDashboardPreset: vi.fn(),
+}));
+vi.mock('@/modules/dashboard/api', async (original) => ({
+  ...(await original<typeof import('@/modules/dashboard/api')>()),
+  ...dashboardApi,
+}));
 
 import { StarterPackWizard } from './starter-pack-wizard';
 
@@ -33,7 +41,12 @@ const row = (id: string, over: Partial<BuiltinSource> = {}): BuiltinSource => ({
   data_shapes: ['news'],
   ...over,
 });
-const wrap = (onAddConnector?: () => void, onBuildDashboard?: () => void, onSourceIdsChange?: (ids: string[]) => void) =>
+const wrap = (
+  onAddConnector?: () => void,
+  onBuildDashboard?: () => void,
+  onSourceIdsChange?: (ids: string[]) => void,
+  onDashboardApplied?: (dashboardId: string) => void,
+) =>
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <NextIntlClientProvider locale="en-US" messages={{ sources: getCatalog('en-us', 'sources') }}>
@@ -43,6 +56,7 @@ const wrap = (onAddConnector?: () => void, onBuildDashboard?: () => void, onSour
           onAddConnector={onAddConnector}
           onBuildDashboard={onBuildDashboard}
           onSourceIdsChange={onSourceIdsChange}
+          onDashboardApplied={onDashboardApplied}
         />
       </NextIntlClientProvider>
     </QueryClientProvider>,
@@ -312,6 +326,25 @@ describe('StarterPackWizard', () => {
     await waitFor(() => expect(within(screen.getByTestId('starter-row-hn_top')).getByText('Done')).toBeTruthy());
     await userEvent.click(await screen.findByRole('button', { name: 'Next' }));
     expect(await screen.findByRole('checkbox', { name: 'Create gadgets' })).toBeTruthy();
+  });
+
+  it('passes the dashboard the gadgets were applied to to onDashboardApplied', async () => {
+    dashboardApi.previewDashboardPreset.mockResolvedValue({
+      name: 'Auto gadgets',
+      preview_fingerprint: 'f'.repeat(64),
+      slots: [{ slot_id: 'news', renderer: 'news', source_ids: ['hn_top'], warnings: [] }],
+      unplaced_source_ids: [],
+    });
+    dashboardApi.applyDashboardPreset.mockResolvedValue({ id: 'new-d' });
+    const onDashboardApplied = vi.fn();
+    wrap(undefined, undefined, undefined, onDashboardApplied);
+    await keepOnly(['hn_top']);
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(within(screen.getByTestId('starter-row-hn_top')).getByText('Done')).toBeTruthy());
+    await userEvent.click(await screen.findByRole('button', { name: 'Next' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(onDashboardApplied).toHaveBeenCalledWith('new-d'));
   });
 
   it('hides the gadget step when no source succeeded', async () => {

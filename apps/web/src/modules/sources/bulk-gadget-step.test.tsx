@@ -33,17 +33,28 @@ const preview = (over: Partial<PresetPreview> = {}) =>
     ...over,
   }) as unknown as PresetPreview;
 
-const renderStep = (sourceIds: string[], targetDashboard?: { id: string; revision: number }) =>
+/**
+ * Renders the step inside its providers and returns the spies the tests assert on.
+ *
+ * @param sourceIds Source ids the step builds gadgets from.
+ * @param targetDashboard Active dashboard, when the step may append to it.
+ */
+const renderStep = (sourceIds: string[], targetDashboard?: { id: string; revision: number }) => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+  const onApplied = vi.fn();
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={queryClient}>
       <NextIntlClientProvider
         locale="en-US"
         messages={{ sources: getCatalog('en-us', 'sources'), gadgetSettings: getCatalog('en-us', 'gadgetSettings') }}
       >
-        <BulkGadgetStep sourceIds={sourceIds} targetDashboard={targetDashboard} onApplied={vi.fn()} />
+        <BulkGadgetStep sourceIds={sourceIds} targetDashboard={targetDashboard} onApplied={onApplied} />
       </NextIntlClientProvider>
     </QueryClientProvider>,
   );
+  return { onApplied, invalidate };
+};
 
 beforeEach(() => {
   Object.values(api).forEach((mock) => mock.mockReset());
@@ -74,8 +85,9 @@ describe('BulkGadgetStep', () => {
     );
   });
 
-  it('creates new dashboard without target', async () => {
-    renderStep(['a', 'b']);
+  it('creates new dashboard without target and reports the new dashboard id', async () => {
+    api.applyDashboardPreset.mockResolvedValueOnce({ id: 'new-d' });
+    const { onApplied } = renderStep(['a', 'b']);
     expect(screen.queryByRole('radio', { name: 'Current dashboard' })).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
     await waitFor(() =>
@@ -84,6 +96,83 @@ describe('BulkGadgetStep', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
     await waitFor(() => expect(api.applyDashboardPreset).toHaveBeenCalledTimes(1));
     expect(api.applyDashboardPreset.mock.calls[0][1]).toMatchObject({ mode: 'create', target_dashboard_id: null, expected_revision: null });
+    await waitFor(() => expect(onApplied).toHaveBeenCalledWith('new-d'));
+  });
+
+  it('shows what each preview warning means and the unplaced count', async () => {
+    api.previewDashboardPreset.mockResolvedValueOnce(
+      preview({
+        slots: [
+          {
+            slot_id: 'news',
+            renderer: 'news',
+            source_ids: ['a'],
+            scope: {},
+            filters: {},
+            highlight_rules: [],
+            sources: [],
+            warnings: [
+              { code: 'source_unavailable', capability: null, source_id: 'a', setup_group: 'data_sources' },
+              { code: 'something_new', capability: null, source_id: null, setup_group: null },
+            ],
+          },
+        ] as PresetPreview['slots'],
+        unplaced_source_ids: ['c'],
+      }),
+    );
+    renderStep(['a', 'c']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByText('A chosen source is not active.')).toBeTruthy();
+    expect(screen.getByText('This gadget needs attention after applying.')).toBeTruthy();
+    expect(screen.getByText('1 sources did not fit any gadget and were left out.')).toBeTruthy();
+  });
+
+  it('shows a generic failure and keeps Apply enabled on a 422', async () => {
+    api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(422, 'Bad config', { code: 'invalid_dashboard_configuration' }));
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('Could not create the gadgets. Try again.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('drops the plan and offers a new preview on a 409 revision conflict', async () => {
+    api.applyDashboardPreset.mockRejectedValueOnce(
+      new ApiError(409, 'The resource changed', { code: 'revision_conflict', details: { current_revision: 4 } }),
+    );
+    const { invalidate } = renderStep(['a', 'b'], { id: 'd1', revision: 3 });
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('The gadget plan changed since it was previewed. Preview again before applying.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Apply' })).toBeNull();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['dashboard', 'd1'] });
+    await userEvent.click(screen.getByRole('button', { name: 'Preview again' }));
+    await waitFor(() => expect(api.previewDashboardPreset).toHaveBeenCalledTimes(2));
+  });
+
+  it('discards the plan when the owner switches target', async () => {
+    renderStep(['a', 'b'], { id: 'd1', revision: 3 });
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByRole('button', { name: 'Apply' })).toBeTruthy();
+    await userEvent.click(screen.getByRole('radio', { name: 'New dashboard' }));
+    expect(screen.queryByRole('button', { name: 'Apply' })).toBeNull();
+  });
+
+  it('disables Apply when the preview has no slots', async () => {
+    api.previewDashboardPreset.mockResolvedValueOnce(preview({ slots: [] }));
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByText('None of these sources fits a gadget.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('shows limit error and disables Apply on instance_limit', async () => {
+    api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(409, 'instance_limit', { code: 'instance_limit' }));
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    expect(await screen.findByText('This dashboard has reached its gadget limit. Remove gadgets or choose a new dashboard.')).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('re-previews after 409 preview_changed', async () => {
@@ -94,15 +183,6 @@ describe('BulkGadgetStep', () => {
     expect(await screen.findByText('The gadget plan changed since it was previewed. Preview again before applying.')).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: 'Preview again' }));
     await waitFor(() => expect(api.previewDashboardPreset).toHaveBeenCalledTimes(2));
-  });
-
-  it('shows limit error and disables Apply on instance_limit', async () => {
-    api.applyDashboardPreset.mockRejectedValueOnce(new ApiError(409, 'instance_limit', { code: 'instance_limit' }));
-    renderStep(['a', 'b']);
-    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
-    expect(await screen.findByText('This dashboard has reached its gadget limit. Remove gadgets or choose a new dashboard.')).toBeTruthy();
-    expect((screen.getByRole('button', { name: 'Apply' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('hides the target choice and apply when the create checkbox is off', async () => {

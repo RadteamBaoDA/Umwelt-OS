@@ -346,16 +346,20 @@ function ConnectedStarterWizard({
   onClose,
   onBuildDashboard,
   targetDashboard,
+  onDashboardApplied,
 }: {
   onClose: () => void;
   onBuildDashboard: () => void;
   /** Active dashboard the gadget step may append to; omitted when there is none, which leaves new-dashboard mode only. */
   targetDashboard?: { id: string; revision: number };
+  /** Opens the dashboard the gadgets were applied to; the owner's page selects it, so the wizard does not navigate itself. */
+  onDashboardApplied: (dashboardId: string) => void;
 }) {
   const queryClient = useQueryClient();
   return (
     <StarterPackWizard
       targetDashboard={targetDashboard}
+      onDashboardApplied={onDashboardApplied}
       onClose={onClose}
       onChanged={() => {
         void queryClient.invalidateQueries({ queryKey: sourceKeys.list });
@@ -611,6 +615,14 @@ function DashboardOverlays({ data, session, crud, intents, ui, layoutOperationPe
       {starterOpen && (
         <ConnectedStarterWizard
           targetDashboard={activeDashboard ? { id: activeDashboard.id, revision: activeDashboard.revision } : undefined}
+          onDashboardApplied={(dashboardId) => {
+            // Appended gadgets keep the active dashboard id, so only a different dashboard needs a route change.
+            if (dashboardId === data.selectedDashboardId) return;
+            data.navigateToDashboard(dashboardId, true);
+            session.setActiveGroupId('');
+            session.setIsDirty(false);
+            session.setIsEditMode(false);
+          }}
           onClose={() => setStarterOpen(false)}
           onBuildDashboard={() => {
             setStarterOpen(false);

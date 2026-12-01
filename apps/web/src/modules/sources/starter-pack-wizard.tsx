@@ -771,6 +771,56 @@ function visiblePacks(builtinById: Map<string, BuiltinSource>) {
   })).filter((pack) => pack.items.length > 0 || pack.guide);
 }
 
+/** Props of {@link StarterPackWizard}. */
+export interface StarterPackWizardProps {
+  /** Closes the dialog. */
+  onClose: () => void;
+  /** Called after each source-changing step so the caller can refresh its source queries. */
+  onChanged: () => void;
+  /** Opens the generic connector wizard from the LinkedIn-via-Gmail guide card. */
+  onAddConnector?: () => void;
+  /** Adds the primary "Build my dashboard" action to the finished run. */
+  onBuildDashboard?: () => void;
+  /** Receives the collected source ids whenever they change. */
+  onSourceIdsChange?: (ids: string[]) => void;
+  /** Dashboard the gadget step may append to; without it the gadget step only creates a new one. */
+  targetDashboard?: { id: string; revision: number };
+  /** Receives the id of the dashboard the gadgets were applied to. */
+  onDashboardApplied?: (dashboardId: string) => void;
+}
+
+/**
+ * Gadget step of the wizard. Once the gadgets are applied it refreshes the wizard's source queries through `onChanged`
+ * and then reports the dashboard id, so the caller can open that dashboard.
+ *
+ * @param props.sourceIds Source ids the gadgets are built from.
+ * @param props.targetDashboard Active dashboard the gadgets may be appended to.
+ * @param props.onChanged Refreshes the wizard's source queries after an apply.
+ * @param props.onDashboardApplied Receives the dashboard id the gadgets were applied to.
+ */
+function WizardGadgetStep({
+  sourceIds,
+  targetDashboard,
+  onChanged,
+  onDashboardApplied,
+}: {
+  sourceIds: string[];
+  targetDashboard?: { id: string; revision: number };
+  onChanged: () => void;
+  onDashboardApplied?: (dashboardId: string) => void;
+}) {
+  return (
+    <BulkGadgetStep
+      sourceIds={sourceIds}
+      targetDashboard={targetDashboard}
+      onApplied={(dashboardId) => {
+        onChanged();
+        onDashboardApplied?.(dashboardId);
+      }}
+    />
+  );
+}
+
 /**
  * Starter-pack dialog: choose ready-made sources grouped by pack, create them one at a time, then (when the run left at
  * least one source) optionally turn them into gadgets with {@link BulkGadgetStep}.
@@ -785,6 +835,7 @@ function visiblePacks(builtinById: Map<string, BuiltinSource>) {
  * `onAddConnector` opens the generic connector wizard for the LinkedIn-via-Gmail guide card. `onBuildDashboard`, when given,
  * adds a primary "Build my dashboard" action to the finished run (at least one source created or present).
  * `targetDashboard` is the dashboard the gadget step may append to; without it the gadget step only creates a new one.
+ * `onDashboardApplied` receives the id of the dashboard the gadgets were applied to, so the page can open it.
  */
 export function StarterPackWizard({
   onClose,
@@ -793,14 +844,8 @@ export function StarterPackWizard({
   onBuildDashboard,
   onSourceIdsChange,
   targetDashboard,
-}: {
-  onClose: () => void;
-  onChanged: () => void;
-  onAddConnector?: () => void;
-  onBuildDashboard?: () => void;
-  onSourceIdsChange?: (ids: string[]) => void;
-  targetDashboard?: { id: string; revision: number };
-}) {
+  onDashboardApplied,
+}: StarterPackWizardProps) {
   const t = useTranslations('sources');
   const { csrfToken } = useWorkspaceSession();
   const { builtins, existing, catalog } = useStarterSources();
@@ -887,7 +932,12 @@ export function StarterPackWizard({
         />
       )}
       {index === 2 && steps.length > 2 && (
-        <BulkGadgetStep sourceIds={sourceIds} targetDashboard={targetDashboard} onApplied={() => onChanged()} />
+        <WizardGadgetStep
+          sourceIds={sourceIds}
+          targetDashboard={targetDashboard}
+          onChanged={onChanged}
+          onDashboardApplied={onDashboardApplied}
+        />
       )}
     </WizardShell>
   );

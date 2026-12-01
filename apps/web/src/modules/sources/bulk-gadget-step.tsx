@@ -37,26 +37,47 @@ const FAILURE_KEY = {
  */
 type GadgetPlan = { preview: PresetPreview; request: PresetPreviewRequest; mode: 'create' | 'append'; revision: number | null };
 
+/** Catalog key per preview warning code (`slot.warnings[].code`); codes not listed fall back to `generic`. */
+const WARNING_KEY = {
+  source_unavailable: 'starter.gadgetsWarning.sourceUnavailable',
+  source_incompatible: 'starter.gadgetsWarning.sourceIncompatible',
+  missing_source: 'starter.gadgetsWarning.missingSource',
+  scope_required: 'starter.gadgetsWarning.scopeRequired',
+  generic: 'starter.gadgetsWarning.generic',
+} as const;
+
 /**
- * Maps a preview or apply failure to the step's message. A 409 `preview_changed` means the fingerprint is stale (preview again);
- * a 409 `instance_limit` or any 422 means the dashboard cannot take more gadgets, so Apply stays disabled; anything else is
- * a generic failure.
+ * Picks the catalog key for a preview warning code. Uses an own-property check so codes such as `toString` cannot
+ * resolve to an Object prototype member.
+ *
+ * @param code The `code` of one warning on a preview slot.
+ * @returns The literal catalog key for the warning's message.
+ */
+function warningMessageKey(code: string): (typeof WARNING_KEY)[keyof typeof WARNING_KEY] {
+  return Object.prototype.hasOwnProperty.call(WARNING_KEY, code) ? WARNING_KEY[code as keyof typeof WARNING_KEY] : WARNING_KEY.generic;
+}
+
+/**
+ * Maps a preview or apply failure to the step's message. Only a 409 `instance_limit` means the dashboard is full, which
+ * disables Apply. Every other 409 (`preview_changed`, or a stale `expected_revision` `revision_conflict`) drops the plan so
+ * the owner previews again. The backend has no 422 cap code: a 422 is an invalid request and leaves Apply enabled.
  *
  * @param error The thrown value from the API call.
  * @returns The failure class shown to the owner.
  */
 function gadgetFailure(error: unknown): GadgetFailure {
   if (!(error instanceof ApiError)) return 'failed';
-  if (error.status === 409 && error.code === 'preview_changed') return 'changed';
-  if ((error.status === 409 && error.code === 'instance_limit') || error.status === 422) return 'limit';
+  if (error.status === 409 && error.code === 'instance_limit') return 'limit';
+  if (error.status === 409) return 'changed';
   return 'failed';
 }
 
 /**
  * Preview/apply state of the gadget step: the current plan, the last failure, and the two mutations. The preview targets
  * the active dashboard only in append mode; a new dashboard is requested with a null target. Apply sends the plan's own
- * request, fingerprint and revision. A stale fingerprint (`changed`) drops the plan so Apply cannot resend it; on success
- * the dashboard queries are refreshed and the dashboard id is reported.
+ * request, fingerprint and revision. A stale fingerprint or revision (`changed`) drops the plan so Apply cannot resend it,
+ * and refetches the target dashboard so the re-preview picks up its current revision. On success the dashboard queries
+ * are refreshed and the dashboard id is reported.
  *
  * @param sourceIds Collected source ids the gadgets are built from.
  * @param target Which dashboard the owner chose.
@@ -118,8 +139,13 @@ function useGadgetMutations(
     },
     onError: (error) => {
       const kind = gadgetFailure(error);
-      // A stale fingerprint can never succeed again, so the plan goes and the owner must preview again.
-      if (kind === 'changed') setPlan(null);
+      if (kind === 'changed') {
+        // A stale fingerprint or revision can never succeed again, so the plan goes and the owner must preview again.
+        setPlan(null);
+        // The re-preview reads the target revision from the `targetDashboard` prop, which comes from the dashboard
+        // detail query. Refetch it so the next preview carries the revision the server now holds.
+        if (targetDashboard) void queryClient.invalidateQueries({ queryKey: dashboardKeys.detail(targetDashboard.id) });
+      }
       setFailure(kind);
     },
   });
@@ -177,10 +203,14 @@ function GadgetSlotList({ plan }: { plan: GadgetPlan }) {
             <span className="font-medium">{templateName(slot.renderer, tg)}</span>
             <span className="flex items-center gap-2 text-sm">
               <Badge variant="secondary">{t('starter.gadgetsSlotSources', { count: slot.source_ids.length })}</Badge>
-              {slot.warnings.length > 0 && (
-                <small className="text-muted-foreground">{t('starter.gadgetsWarnings', { count: slot.warnings.length })}</small>
-              )}
             </span>
+            {slot.warnings.length > 0 && (
+              <ul className="m-0 flex basis-full list-none flex-col gap-1 p-0 text-sm text-muted-foreground">
+                {slot.warnings.map((warning, index) => (
+                  <li key={`${warning.code}-${index}`}>{t(warningMessageKey(warning.code))}</li>
+                ))}
+              </ul>
+            )}
           </li>
         ))}
       </ul>
