@@ -305,6 +305,8 @@ export type DashboardPreset = {
 /** Input selecting explicit source IDs for known preset slots and an optional target. */
 export type PresetPreviewRequest = {
   slot_sources?: Record<string, string[]>;
+  /** Sources placed into preset slots by data shape when the caller does not name a slot; the server returns the ones it could not place as `unplaced_source_ids`. */
+  auto_source_ids?: string[];
   target_dashboard_id?: string | null;
 };
 
@@ -330,6 +332,8 @@ export type PresetPreview = {
     mobile: { columns: number; items: { slot_id: string; x: number; y: number; w: number; h: number }[] };
   };
   preview_fingerprint: string;
+  /** `auto_source_ids` the server could not place in any slot; empty when every one was placed. */
+  unplaced_source_ids: string[];
 };
 
 /** Write payload for creating a reusable gadget definition. */
