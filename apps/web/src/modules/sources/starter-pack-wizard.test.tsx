@@ -115,6 +115,20 @@ describe('StarterPackWizard', () => {
     expect(await screen.findByRole('checkbox', { name: 'Create gadgets' })).toBeTruthy();
   });
 
+  it('shows the all-present message instead of "0 created" when every template row is already active', async () => {
+    api.listBuiltinSources.mockResolvedValue([
+      row('hn_top', { source_id: 's1', enabled: true }),
+      row('bbc_world', { source_id: 's2', enabled: true }),
+    ]);
+    wrap();
+    await keepOnly([]);
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    expect(await screen.findByText('All 2 sources are already added; nothing new to create.')).toBeTruthy();
+    expect(screen.queryByText(/0 created or present/)).toBeNull();
+    expect(api.enableBuiltinSource).not.toHaveBeenCalled();
+  });
+
   it('keeps Next disabled when nothing is selected and every added row is paused', async () => {
     api.listBuiltinSources.mockResolvedValue([
       row('hn_top', { source_id: 's1', enabled: false }),

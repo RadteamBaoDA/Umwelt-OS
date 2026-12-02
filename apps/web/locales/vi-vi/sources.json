@@ -262,6 +262,7 @@
   "starter.statusFailed": "Thất bại",
   "starter.running": "Đang tạo lần lượt từng nguồn…",
   "starter.summary": "{done} đã tạo hoặc đã có, {failed} thất bại.",
+  "starter.summaryAllPresent": "{count, plural, other {Tất cả # nguồn đã có sẵn; không cần tạo mới.}}",
   "starter.retryFailed": "Thử lại mục thất bại",
   "starter.linkedinTitle": "Việc làm LinkedIn (qua Gmail)",
   "starter.linkedinIntro": "LinkedIn không cho phép thu thập tự động, nên hãy dùng cảnh báo việc làm của chính bạn.",

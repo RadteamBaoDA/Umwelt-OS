@@ -251,27 +251,41 @@ function LinkedinGuide({ onAddConnector }: { onAddConnector?: () => void }) {
   );
 }
 
-/** Step 2: running/summary line, one status row per frozen item and a retry button for failed rows. */
+/**
+ * Step 2: running/summary line, one status row per frozen item and a retry button for failed rows.
+ * `alreadyAdded` is the number of active sources the owner already had; it is shown instead of the
+ * created/failed summary when nothing needed creating (every template row was already added).
+ */
 function StarterProgressStep({
   running,
   runItems,
   statuses,
   nameOf,
   onRetry,
+  alreadyAdded,
 }: {
   running: boolean;
   runItems: PackItem[];
   statuses: Record<string, RowStatus>;
   nameOf: (item: PackItem) => string;
   onRetry: (items: PackItem[]) => void;
+  alreadyAdded: number;
 }) {
   const t = useTranslations('sources');
   const failed = runItems.filter((item) => statuses[item.id]?.state === 'failed');
   const doneCount = runItems.filter((item) => statuses[item.id]?.state === 'done' || statuses[item.id]?.state === 'exists').length;
+  // Nothing was run: the owner proceeded only with sources they already had, so "0 created" would mislead.
+  const allPresent = runItems.length === 0 && alreadyAdded > 0;
   return (
     <section className="flex flex-col gap-3" aria-live="polite" aria-label={t('step.starterCreate')}>
       {running && <p role="status">{t('starter.running')}</p>}
-      {!running && <p role="status">{t('starter.summary', { done: doneCount, failed: failed.length })}</p>}
+      {!running && (
+        <p role="status">
+          {allPresent
+            ? t('starter.summaryAllPresent', { count: alreadyAdded })
+            : t('starter.summary', { done: doneCount, failed: failed.length })}
+        </p>
+      )}
       <ul className="m-0 flex list-none flex-col gap-2 p-0">
         {runItems.map((item) => {
           const status = statuses[item.id];
@@ -910,7 +924,16 @@ export function StarterPackWizard({
           onAddConnector={onAddConnector}
         />
       )}
-      {index === 1 && <StarterProgressStep running={running} runItems={runItems} statuses={statuses} nameOf={nameOf} onRetry={retry} />}
+      {index === 1 && (
+        <StarterProgressStep
+          running={running}
+          runItems={runItems}
+          statuses={statuses}
+          nameOf={nameOf}
+          onRetry={retry}
+          alreadyAdded={sourceIds.length}
+        />
+      )}
       {index === 2 && steps.length > 2 && (
         <WizardGadgetStep
           sourceIds={sourceIds}

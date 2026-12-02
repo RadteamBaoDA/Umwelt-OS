@@ -262,6 +262,7 @@
   "starter.statusFailed": "Failed",
   "starter.running": "Creating sources one by one…",
   "starter.summary": "{done} created or present, {failed} failed.",
+  "starter.summaryAllPresent": "{count, plural, one {All # source is already added; nothing new to create.} other {All # sources are already added; nothing new to create.}}",
   "starter.retryFailed": "Retry failed",
   "starter.linkedinTitle": "LinkedIn jobs (via Gmail)",
   "starter.linkedinIntro": "LinkedIn does not allow scraping, so use your own job alerts.",
