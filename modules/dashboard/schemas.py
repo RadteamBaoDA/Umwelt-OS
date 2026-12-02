@@ -412,6 +412,10 @@ class PresetPreviewRequest(StrictConfiguration):
         default_factory=dict, max_length=16
     )
     auto_source_ids: list[UUID] = Field(default_factory=list, max_length=64)
+    # Localized gadget labels keyed by data shape (e.g. "news"); used only by the auto preset.
+    auto_slot_labels: dict[
+        Annotated[str, Field(max_length=32)], Annotated[str, Field(min_length=1, max_length=40)]
+    ] = Field(default_factory=dict, max_length=16)
     target_dashboard_id: UUID | None = None
 
     @model_validator(mode="after")
@@ -747,6 +751,8 @@ class PresetSlotPreview(StrictConfiguration):
 
     slot_id: str
     renderer: str
+    # Gadget title the slot will get (None: the renderer's display name); part of the preview fingerprint.
+    label: str | None = None
     source_ids: list[UUID]
     scope: dict[str, object]
     filters: dict[str, object]

@@ -64,12 +64,31 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('BulkGadgetStep', () => {
+  it('sends localized shape labels on preview and apply and lists the slot label', async () => {
+    api.previewDashboardPreset.mockResolvedValue(
+      preview({ slots: [{ ...preview().slots[0], label: 'Tin tức' }] as PresetPreview['slots'] }),
+    );
+    renderStep(['a', 'b']);
+    await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
+    expect(await screen.findByText('Tin tức')).toBeTruthy();
+    const labels = api.previewDashboardPreset.mock.calls[0][1].auto_slot_labels;
+    expect(labels).toMatchObject({ news: 'News', event: 'Events', job: 'Jobs', video: 'Media', series: 'Markets' });
+    expect(Object.keys(labels).length).toBeLessThanOrEqual(16);
+    await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
+    await waitFor(() => expect(api.applyDashboardPreset).toHaveBeenCalledTimes(1));
+    expect(api.applyDashboardPreset.mock.calls[0][1].auto_slot_labels).toEqual(labels);
+  });
+
   it('previews with auto ids and appends to current dashboard', async () => {
     renderStep(['a', 'b'], { id: 'd1', revision: 3 });
     expect((screen.getByRole('radio', { name: 'Current dashboard' }) as HTMLElement).getAttribute('aria-checked')).toBe('true');
     await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
     await waitFor(() => expect(api.previewDashboardPreset).toHaveBeenCalledTimes(1));
-    expect(api.previewDashboardPreset).toHaveBeenCalledWith('auto', { auto_source_ids: ['a', 'b'], target_dashboard_id: 'd1' }, 'c');
+    expect(api.previewDashboardPreset).toHaveBeenCalledWith(
+      'auto',
+      expect.objectContaining({ auto_source_ids: ['a', 'b'], target_dashboard_id: 'd1' }),
+      'c',
+    );
     await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
     await waitFor(() => expect(api.applyDashboardPreset).toHaveBeenCalledTimes(1));
     expect(api.applyDashboardPreset).toHaveBeenCalledWith(
@@ -91,7 +110,11 @@ describe('BulkGadgetStep', () => {
     expect(screen.queryByRole('radio', { name: 'Current dashboard' })).toBeNull();
     await userEvent.click(screen.getByRole('button', { name: 'Preview' }));
     await waitFor(() =>
-      expect(api.previewDashboardPreset).toHaveBeenCalledWith('auto', { auto_source_ids: ['a', 'b'], target_dashboard_id: null }, 'c'),
+      expect(api.previewDashboardPreset).toHaveBeenCalledWith(
+        'auto',
+        expect.objectContaining({ auto_source_ids: ['a', 'b'], target_dashboard_id: null }),
+        'c',
+      ),
     );
     await userEvent.click(await screen.findByRole('button', { name: 'Apply' }));
     await waitFor(() => expect(api.applyDashboardPreset).toHaveBeenCalledTimes(1));

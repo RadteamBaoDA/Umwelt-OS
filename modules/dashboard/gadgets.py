@@ -950,14 +950,19 @@ def _auto_primary_shape(shapes: frozenset[DataShape]) -> DataShape | None:
 
 
 def _auto_group_slots(
-    renderer_id: str, shape: DataShape, members: list[AutoSource]
+    renderer_id: str,
+    shape: DataShape,
+    members: list[AutoSource],
+    labels: Mapping[str, str] | None = None,
 ) -> tuple[list[PresetSlot], dict[str, list[UUID]]]:
     """Split one shape group into gadget slots and their source bindings.
 
     Measurement and single-source renderers take one source per gadget (matching how preset seeding
     binds them), labelled with the source name. Other renderers chunk by their ``max_sources`` (default
-    32) and get the shape label, numbered when the group needs several chunks.
+    32) and get the shape label, numbered when the group needs several chunks. ``labels`` (keyed by shape)
+    overrides ``AUTO_SHAPE_LABELS`` for the shapes it names, so the owner's locale can label the gadgets.
     """
+    shape_label = (labels or {}).get(shape) or AUTO_SHAPE_LABELS[shape]
     descriptor = renderer_descriptor(renderer_id)
     per_source = descriptor.source_mode == "single" or renderer_id in MEASUREMENT_RENDERERS
     chunk_size = 1 if per_source else (descriptor.max_sources or _AUTO_MULTI_CHUNK)
@@ -969,21 +974,24 @@ def _auto_group_slots(
         if per_source:
             label = chunk[0].name
         elif len(chunks) > 1:
-            label = f"{AUTO_SHAPE_LABELS[shape]} {number}"
+            label = f"{shape_label} {number}"
         else:
-            label = AUTO_SHAPE_LABELS[shape]
+            label = shape_label
         slots.append(PresetSlot(slot_id, renderer_id, label))
         bindings[slot_id] = [source.id for source in chunk]
     return slots, bindings
 
 
-def build_auto_preset(sources: Sequence[AutoSource]) -> AutoPresetPlan:
+def build_auto_preset(
+    sources: Sequence[AutoSource], labels: Mapping[str, str] | None = None
+) -> AutoPresetPlan:
     """Group sources into gadget slots by their routed data shape. Pure: no I/O, no persistence.
 
     Each source takes the first ``AUTO_ROUTES`` shape it produces (per ``source_data_shapes``); sources with
     no routable shape go to ``unplaced``. Output is independent of input order. Slots follow route order,
     then chunk number. Raises ``GadgetConfigError`` (a ``ValueError``, code ``too_many_auto_slots``) when more than
-    ``MAX_AUTO_SLOTS`` gadgets would be created.
+    ``MAX_AUTO_SLOTS`` gadgets would be created. ``labels`` optionally localizes the shape labels (see
+    ``_auto_group_slots``); it only affects slot labels, never grouping.
     """
     groups: dict[DataShape, list[AutoSource]] = {}
     unplaced: list[AutoSource] = []
@@ -999,7 +1007,9 @@ def build_auto_preset(sources: Sequence[AutoSource]) -> AutoPresetPlan:
     for shape, _renderer in AUTO_ROUTES:
         if shape not in groups:
             continue
-        group_slots, bindings = _auto_group_slots(renderer_by_shape[shape], shape, groups[shape])
+        group_slots, bindings = _auto_group_slots(
+            renderer_by_shape[shape], shape, groups[shape], labels
+        )
         slots.extend(group_slots)
         slot_sources.update(bindings)
     if len(slots) > MAX_AUTO_SLOTS:

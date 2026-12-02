@@ -251,21 +251,19 @@ function LinkedinGuide({ onAddConnector }: { onAddConnector?: () => void }) {
   );
 }
 
-/** Step 2: running/summary line (plus the optional Build-my-dashboard action once something exists), one status row per frozen item and a retry button for failed rows. */
+/** Step 2: running/summary line, one status row per frozen item and a retry button for failed rows. */
 function StarterProgressStep({
   running,
   runItems,
   statuses,
   nameOf,
   onRetry,
-  onBuildDashboard,
 }: {
   running: boolean;
   runItems: PackItem[];
   statuses: Record<string, RowStatus>;
   nameOf: (item: PackItem) => string;
   onRetry: (items: PackItem[]) => void;
-  onBuildDashboard?: () => void;
 }) {
   const t = useTranslations('sources');
   const failed = runItems.filter((item) => statuses[item.id]?.state === 'failed');
@@ -298,13 +296,6 @@ function StarterProgressStep({
           );
         })}
       </ul>
-      {!running && onBuildDashboard && doneCount > 0 && (
-        <div>
-          <Button type="button" onClick={onBuildDashboard}>
-            {t('buildDashboard')}
-          </Button>
-        </div>
-      )}
       {!running && failed.length > 0 && (
         <div>
           <Button type="button" variant="outline" onClick={() => onRetry(failed)}>
@@ -779,8 +770,6 @@ export interface StarterPackWizardProps {
   onChanged: () => void;
   /** Opens the generic connector wizard from the LinkedIn-via-Gmail guide card. */
   onAddConnector?: () => void;
-  /** Adds the primary "Build my dashboard" action to the finished run. */
-  onBuildDashboard?: () => void;
   /** Receives the collected source ids whenever they change. */
   onSourceIdsChange?: (ids: string[]) => void;
   /** Dashboard the gadget step may append to; without it the gadget step only creates a new one. */
@@ -832,8 +821,7 @@ function WizardGadgetStep({
  * one template, or a custom free pick of every built-in) chooses the rows and prefills the shared settings block.
  * `onSourceIdsChange` receives the ids of the sources the run created plus the active sources already present in the shown
  * rows; the gadget step consumes them.
- * `onAddConnector` opens the generic connector wizard for the LinkedIn-via-Gmail guide card. `onBuildDashboard`, when given,
- * adds a primary "Build my dashboard" action to the finished run (at least one source created or present).
+ * `onAddConnector` opens the generic connector wizard for the LinkedIn-via-Gmail guide card.
  * `targetDashboard` is the dashboard the gadget step may append to; without it the gadget step only creates a new one.
  * `onDashboardApplied` receives the id of the dashboard the gadgets were applied to, so the page can open it.
  */
@@ -841,7 +829,6 @@ export function StarterPackWizard({
   onClose,
   onChanged,
   onAddConnector,
-  onBuildDashboard,
   onSourceIdsChange,
   targetDashboard,
   onDashboardApplied,
@@ -868,20 +855,22 @@ export function StarterPackWizard({
     onSourceIdsChange,
   );
   const picked = shownPacks.flatMap((pack) => pack.items).filter((item) => !isAdded(item) && !edits.unchecked.has(item.id));
-  const ready = loaded && picked.length > 0 && picked.every((item) => nameOf(item).trim().length > 0 && editTextValid(item, textOf(item)));
+  const activeIds = activeSourceIds(
+    shownPacks.flatMap((pack) => pack.items),
+    builtinById,
+    existing.data?.items ?? [],
+    defaultName,
+  );
+  // Next is allowed with nothing new picked when active existing rows can still feed the gadget step.
+  const ready =
+    loaded &&
+    (picked.length > 0 || activeIds.length > 0) &&
+    picked.every((item) => nameOf(item).trim().length > 0 && editTextValid(item, textOf(item)));
 
   /** Starts creation when leaving the choose step; the progress step shows the outcome. */
   async function onNext(): Promise<boolean> {
     if (index !== 0) return true;
-    begin(
-      picked,
-      activeSourceIds(
-        shownPacks.flatMap((pack) => pack.items),
-        builtinById,
-        existing.data?.items ?? [],
-        defaultName,
-      ),
-    );
+    begin(picked, activeIds);
     return true;
   }
 
@@ -921,16 +910,7 @@ export function StarterPackWizard({
           onAddConnector={onAddConnector}
         />
       )}
-      {index === 1 && (
-        <StarterProgressStep
-          running={running}
-          runItems={runItems}
-          statuses={statuses}
-          nameOf={nameOf}
-          onRetry={retry}
-          onBuildDashboard={onBuildDashboard}
-        />
-      )}
+      {index === 1 && <StarterProgressStep running={running} runItems={runItems} statuses={statuses} nameOf={nameOf} onRetry={retry} />}
       {index === 2 && steps.length > 2 && (
         <WizardGadgetStep
           sourceIds={sourceIds}

@@ -52,6 +52,31 @@ const WARNING_KEY = {
   generic: 'starter.gadgetsWarning.generic',
 } as const;
 
+/** Data shapes the auto preset labels, each with a literal catalog key; `video` shares the media label. */
+const SHAPE_LABEL_KEY = {
+  news: 'starter.shapeLabel.news',
+  event: 'starter.shapeLabel.event',
+  job: 'starter.shapeLabel.job',
+  messages: 'starter.shapeLabel.messages',
+  media: 'starter.shapeLabel.media',
+  video: 'starter.shapeLabel.media',
+  project_activity: 'starter.shapeLabel.project_activity',
+  weather: 'starter.shapeLabel.weather',
+  series: 'starter.shapeLabel.series',
+  measurement: 'starter.shapeLabel.measurement',
+} as const;
+
+/**
+ * Builds the owner-locale gadget label per data shape that the server uses for the auto preset's titles. The same map
+ * must go on preview and apply because the labels are part of the preview fingerprint.
+ *
+ * @param t Sources-namespace translator.
+ * @returns Label per shape, at most 10 short entries.
+ */
+function shapeLabels(t: ReturnType<typeof useTranslations<'sources'>>): Record<string, string> {
+  return Object.fromEntries(Object.entries(SHAPE_LABEL_KEY).map(([shape, key]) => [shape, t(key)]));
+}
+
 /**
  * Picks the catalog key for a preview warning code. Uses an own-property check so codes such as `toString` cannot
  * resolve to an Object prototype member.
@@ -115,6 +140,7 @@ function useGadgetMutations(
     mutationFn: async () => {
       const request: PresetPreviewRequest = {
         auto_source_ids: sourceIds,
+        auto_slot_labels: shapeLabels(t),
         target_dashboard_id: mode === 'append' ? (targetDashboard?.id ?? null) : null,
       };
       const preview = await previewDashboardPreset('auto', request, csrfToken);
@@ -199,7 +225,7 @@ function GadgetTargetChoice({ target, onChange }: { target: GadgetTarget; onChan
 }
 
 /**
- * Rows of a previewed plan: one per slot with its template name, source count and warnings, then notes for an empty plan
+ * Rows of a previewed plan: one per slot with its gadget label (and the template name under it), source count and warnings, then notes for an empty plan
  * and for source ids the server could not place in any slot.
  *
  * @param props.plan The previewed plan to list.
@@ -214,7 +240,10 @@ function GadgetSlotList({ plan }: { plan: GadgetPlan }) {
       <ul className="m-0 flex list-none flex-col gap-2 p-0" data-testid="bulk-gadget-slots">
         {slots.map((slot) => (
           <li key={slot.slot_id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border p-3">
-            <span className="font-medium">{templateName(slot.renderer, tg)}</span>
+            <span className="flex flex-col">
+              <span className="font-medium">{slot.label ?? templateName(slot.renderer, tg)}</span>
+              {slot.label && <span className="text-xs text-muted-foreground">{templateName(slot.renderer, tg)}</span>}
+            </span>
             <span className="flex items-center gap-2 text-sm">
               <Badge variant="secondary">{t('starter.gadgetsSlotSources', { count: slot.source_ids.length })}</Badge>
             </span>

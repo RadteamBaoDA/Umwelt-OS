@@ -14605,6 +14605,10 @@ export interface components {
          * @description Validate preset apply intent; replace and append require an explicit target and current revision.
          */
         PresetApplyRequest: {
+            /** Auto Slot Labels */
+            auto_slot_labels?: {
+                [key: string]: string;
+            };
             /** Auto Source Ids */
             auto_source_ids?: string[];
             /** Expected Revision */
@@ -14696,6 +14700,10 @@ export interface components {
          *     ``slot_sources``; static presets reject it. Both rules are enforced in ``_presets._resolve_preset``.
          */
         PresetPreviewRequest: {
+            /** Auto Slot Labels */
+            auto_slot_labels?: {
+                [key: string]: string;
+            };
             /** Auto Source Ids */
             auto_source_ids?: string[];
             /** Slot Sources */
@@ -14718,6 +14726,8 @@ export interface components {
             highlight_rules: {
                 [key: string]: unknown;
             }[];
+            /** Label */
+            label?: string | null;
             /** Renderer */
             renderer: string;
             /** Scope */

@@ -234,7 +234,6 @@ function SourceDialogs({
   registerTransitionGuard,
   refresh,
   onCreated,
-  onBuildDashboard,
 }: {
   dialog: DialogState;
   editSession: number;
@@ -244,7 +243,6 @@ function SourceDialogs({
   registerTransitionGuard: (guard: (() => boolean) | null) => void;
   refresh: () => void;
   onCreated: (sourceId: string) => void;
-  onBuildDashboard: () => void;
 }) {
   const closeDialog = () => transition(null);
   if (dialog?.kind === 'builtin')
@@ -262,7 +260,6 @@ function SourceDialogs({
     return (
       <StarterPackWizard
         key={editSession}
-        onBuildDashboard={onBuildDashboard}
         onAddConnector={() => transition({ kind: 'connector' })}
         onClose={closeDialog}
         onChanged={refresh}
@@ -465,7 +462,6 @@ export function SourceList() {
         registerTransitionGuard={registerTransitionGuard}
         refresh={refresh}
         onCreated={setCreatedId}
-        onBuildDashboard={() => router.push('/dashboard?preset=monitor')}
       />
       <CreatedSourceNote items={items} sourceId={createdId} />
       <SourcesLoadState

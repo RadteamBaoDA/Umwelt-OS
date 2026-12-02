@@ -141,13 +141,22 @@ export function DensityToggle() {
 }
 
 /**
- * Header ⋯ menu grouping the secondary dashboard settings: the density switch for everyone and "Manage topics"
- * for workspace owners only (`onOpenManagement` is the only owner-gated action it triggers).
+ * Header ⋯ menu grouping the secondary dashboard settings: the density switch for everyone, plus "Bulk add" and
+ * "Manage topics" for workspace owners only.
  *
- * @param props.isOwner Shows the Manage topics entry when true.
+ * @param props.isOwner Shows the owner-only entries when true.
  * @param props.onOpenManagement Opens the topics and highlights management dialog.
+ * @param props.onBulkAdd Opens the bulk-add starter wizard against the active dashboard; the entry is hidden without it.
  */
-export function HeaderMoreMenu({ isOwner, onOpenManagement }: { isOwner: boolean; onOpenManagement: () => void }) {
+export function HeaderMoreMenu({
+  isOwner,
+  onOpenManagement,
+  onBulkAdd,
+}: {
+  isOwner: boolean;
+  onOpenManagement: () => void;
+  onBulkAdd?: () => void;
+}) {
   const t = useTranslations('dashboard');
   return (
     <DropdownMenu>
@@ -161,6 +170,11 @@ export function HeaderMoreMenu({ isOwner, onOpenManagement }: { isOwner: boolean
         {isOwner && (
           <>
             <DropdownMenuSeparator />
+            {onBulkAdd && (
+              <DropdownMenuItem onSelect={onBulkAdd} className="gap-2 text-xs">
+                <span>{t('bulkAdd')}</span>
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onSelect={onOpenManagement} className="gap-2 text-xs">
               <span>{t('manage.topicsAndHighlights')}</span>
             </DropdownMenuItem>
@@ -184,6 +198,8 @@ interface HeaderProps extends SwitcherProps {
   /** Terminal-skin header shortcut: enters edit mode and opens the Add gadget dialog. */
   onAddGadget: () => void;
   onOpenManagement: () => void;
+  /** Opens the bulk-add starter wizard; omit to hide the menu entry. */
+  onBulkAdd?: () => void;
 }
 
 /** Returns the app shell's statusline slot element, or null when no shell footer is mounted. */
@@ -228,7 +244,7 @@ export function DashboardHeader(props: HeaderProps) {
         {greeting && <div className="dash-greeting">{greeting}</div>}
         <StatuslineSummary summary={summary} />
       </div>
-      <HeaderMoreMenu isOwner={isOwner} onOpenManagement={props.onOpenManagement} />
+      <HeaderMoreMenu isOwner={isOwner} onOpenManagement={props.onOpenManagement} onBulkAdd={props.onBulkAdd} />
       {!isAdminViewer && (
         <Button
           type="button"

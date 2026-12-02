@@ -43,7 +43,6 @@ const row = (id: string, over: Partial<BuiltinSource> = {}): BuiltinSource => ({
 });
 const wrap = (
   onAddConnector?: () => void,
-  onBuildDashboard?: () => void,
   onSourceIdsChange?: (ids: string[]) => void,
   onDashboardApplied?: (dashboardId: string) => void,
 ) =>
@@ -54,7 +53,6 @@ const wrap = (
           onClose={() => undefined}
           onChanged={() => undefined}
           onAddConnector={onAddConnector}
-          onBuildDashboard={onBuildDashboard}
           onSourceIdsChange={onSourceIdsChange}
           onDashboardApplied={onDashboardApplied}
         />
@@ -93,20 +91,38 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe('StarterPackWizard', () => {
-  it('shows Build my dashboard after a successful run only when the prop is given', async () => {
-    const build = vi.fn();
-    wrap(undefined, build);
-    await keepOnly(['hn_top']);
-    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Build my dashboard' }));
-    expect(build).toHaveBeenCalledTimes(1);
-    cleanup();
+  it('has no Build my dashboard action on the finished run', async () => {
     wrap();
     await keepOnly(['hn_top']);
     await userEvent.click(screen.getByRole('button', { name: 'Next' }));
-    await screen.findByTestId('starter-row-hn_top');
     await waitFor(() => expect(within(screen.getByTestId('starter-row-hn_top')).getByText('Done')).toBeTruthy());
     expect(screen.queryByRole('button', { name: 'Build my dashboard' })).toBeNull();
+  });
+
+  it('allows Next when every row is already added and still offers the gadget step with the active ids', async () => {
+    const onIds = vi.fn();
+    api.listBuiltinSources.mockResolvedValue([
+      row('hn_top', { source_id: 's1', enabled: true }),
+      row('bbc_world', { source_id: 's2', enabled: true }),
+    ]);
+    wrap(undefined, onIds);
+    await checkbox('Label hn_top');
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(false));
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(onIds.mock.lastCall?.[0]).toEqual(expect.arrayContaining(['s1', 's2'])));
+    expect(api.enableBuiltinSource).not.toHaveBeenCalled();
+    await userEvent.click(await screen.findByRole('button', { name: 'Next' }));
+    expect(await screen.findByRole('checkbox', { name: 'Create gadgets' })).toBeTruthy();
+  });
+
+  it('keeps Next disabled when nothing is selected and every added row is paused', async () => {
+    api.listBuiltinSources.mockResolvedValue([
+      row('hn_top', { source_id: 's1', enabled: false }),
+      row('bbc_world', { source_id: 's2', enabled: false }),
+    ]);
+    wrap();
+    await keepOnly([]);
+    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it('treats a legacy built-in TVMaze source with another name as already added', async () => {
@@ -231,7 +247,7 @@ describe('StarterPackWizard', () => {
     const onIds = vi.fn();
     api.listBuiltinSources.mockResolvedValue([row('hn_top', { source_id: 's1', enabled: false }), row('bbc_world')]);
     api.enableBuiltinSource.mockImplementation(async (provider: string) => row(provider, { source_id: `id-${provider}` }));
-    wrap(undefined, undefined, onIds);
+    wrap(undefined, onIds);
     await keepOnly(['bbc_world']);
     await userEvent.click(screen.getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(within(screen.getByTestId('starter-row-bbc_world')).getByText('Done')).toBeTruthy());
@@ -244,7 +260,7 @@ describe('StarterPackWizard', () => {
   it('includes already active built-in id', async () => {
     const onIds = vi.fn();
     api.listBuiltinSources.mockResolvedValue([row('hn_top', { source_id: 's2', enabled: true }), row('bbc_world')]);
-    wrap(undefined, undefined, onIds);
+    wrap(undefined, onIds);
     await keepOnly(['bbc_world']);
     await userEvent.click(screen.getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(within(screen.getByTestId('starter-row-bbc_world')).getByText('Done')).toBeTruthy());
@@ -337,7 +353,7 @@ describe('StarterPackWizard', () => {
     });
     dashboardApi.applyDashboardPreset.mockResolvedValue({ id: 'new-d' });
     const onDashboardApplied = vi.fn();
-    wrap(undefined, undefined, undefined, onDashboardApplied);
+    wrap(undefined, undefined, onDashboardApplied);
     await keepOnly(['hn_top']);
     await userEvent.click(screen.getByRole('button', { name: 'Next' }));
     await waitFor(() => expect(within(screen.getByTestId('starter-row-hn_top')).getByText('Done')).toBeTruthy());

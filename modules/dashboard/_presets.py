@@ -278,6 +278,7 @@ def _preview_preset_slot(
     return {
         "slot_id": slot.slot_id,
         "renderer": slot.renderer,
+        "label": slot.label or None,
         "source_ids": source_ids,
         "scope": slot_scope,
         "filters": slot_filters,
@@ -375,7 +376,7 @@ async def _resolve_preset(
         for row in states.values()
         if row.status == "active"
     ]
-    plan = gadgets.build_auto_preset(known)
+    plan = gadgets.build_auto_preset(known, payload.auto_slot_labels)
     # Paused/archived/unreadable ids are unplaced: placing them would make apply fail source_changed.
     placed = {source.id for source in known}
     missing = [source_id for source_id in ids if source_id not in placed]
@@ -702,6 +703,7 @@ async def apply_preset(
             PresetPreviewRequest(
                 slot_sources=payload.slot_sources,
                 auto_source_ids=payload.auto_source_ids,
+                auto_slot_labels=payload.auto_slot_labels,
                 target_dashboard_id=target_dashboard_id,
             ),
             scope=scope,

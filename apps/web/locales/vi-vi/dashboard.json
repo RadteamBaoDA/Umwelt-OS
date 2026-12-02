@@ -100,6 +100,7 @@
   "chart.observationCount": "{count, plural, other {# quan sát}}",
   "chart.rebasedNote": "Các chuỗi khác đơn vị: hiển thị % thay đổi từ đầu khoảng thời gian.",
   "chart.tooManySeries": "Đang hiển thị {max} chuỗi đầu tiên; hãy thu hẹp mã hoặc nguồn để xem phần còn lại.",
+  "bulkAdd": "Thêm hàng loạt",
   "manage.topicsAndHighlights": "Chủ đề",
   "manage.topicsAndHighlightsDescription": "Quản lý chủ đề và quy tắc dùng để lọc nội dung trên bảng điều khiển.",
   "manage.topics": "Chủ đề",

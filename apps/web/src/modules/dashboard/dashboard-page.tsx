@@ -118,6 +118,7 @@ function ConnectedHeader({
   onOpenPresets,
   onAddGadget,
   onOpenManagement,
+  onBulkAdd,
 }: {
   data: PageData;
   ops: PageOps;
@@ -126,6 +127,7 @@ function ConnectedHeader({
   onOpenPresets: () => void;
   onAddGadget: () => void;
   onOpenManagement: () => void;
+  onBulkAdd: () => void;
 }) {
   const t = useTranslations('dashboard');
   const { isAdminViewer, isOwner } = useWorkspace();
@@ -170,6 +172,7 @@ function ConnectedHeader({
       }}
       onAddGadget={onAddGadget}
       onOpenManagement={onOpenManagement}
+      onBulkAdd={onBulkAdd}
     />
   );
 }
@@ -344,12 +347,10 @@ function useActivateCreatedGroup(
 /** Starter-pack wizard whose runs refresh every source-backed query so first-run state and gadgets update. */
 function ConnectedStarterWizard({
   onClose,
-  onBuildDashboard,
   targetDashboard,
   onDashboardApplied,
 }: {
   onClose: () => void;
-  onBuildDashboard: () => void;
   /** Active dashboard the gadget step may append to; omitted when there is none, which leaves new-dashboard mode only. */
   targetDashboard?: { id: string; revision: number };
   /** Opens the dashboard the gadgets were applied to; the owner's page selects it, so the wizard does not navigate itself. */
@@ -365,7 +366,6 @@ function ConnectedStarterWizard({
         void queryClient.invalidateQueries({ queryKey: sourceKeys.list });
         void queryClient.invalidateQueries({ queryKey: dashboardKeys.sources });
       }}
-      onBuildDashboard={onBuildDashboard}
     />
   );
 }
@@ -624,11 +624,6 @@ function DashboardOverlays({ data, session, crud, intents, ui, layoutOperationPe
             session.setIsEditMode(false);
           }}
           onClose={() => setStarterOpen(false)}
-          onBuildDashboard={() => {
-            setStarterOpen(false);
-            setPresetInitialId('monitor');
-            setPresetPickerOpen(true);
-          }}
         />
       )}
       <DashboardCrudDialogs
@@ -702,6 +697,7 @@ export function DashboardPage({ dashboardId }: { dashboardId?: string }) {
           ops.session.setIsEditMode(true);
         }}
         onOpenManagement={() => management.setOpen(true)}
+        onBulkAdd={() => ui.setStarterOpen(true)}
       />
       <DashboardTabsArea data={data} ops={ops} crud={crud} intents={intents} ui={ui} isMobile={isMobile} isTablet={isTablet} />
       <DashboardOverlays

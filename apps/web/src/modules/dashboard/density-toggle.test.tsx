@@ -6,10 +6,10 @@ import { getCatalog } from '@locales';
 import { HeaderMoreMenu } from './dashboard-header';
 
 /** Renders the header ⋯ menu for the given owner flag inside the dashboard message catalog. */
-function renderMenu(isOwner: boolean, onOpenManagement = vi.fn()) {
+function renderMenu(isOwner: boolean, onOpenManagement = vi.fn(), onBulkAdd?: () => void) {
   return render(
     <NextIntlClientProvider locale="en-US" messages={{ dashboard: getCatalog('en-us', 'dashboard') }}>
-      <HeaderMoreMenu isOwner={isOwner} onOpenManagement={onOpenManagement} />
+      <HeaderMoreMenu isOwner={isOwner} onOpenManagement={onOpenManagement} onBulkAdd={onBulkAdd} />
     </NextIntlClientProvider>,
   );
 }
@@ -46,5 +46,19 @@ describe('HeaderMoreMenu', () => {
     await userEvent.click(screen.getByRole('button', { name: 'More dashboard actions' }));
     await userEvent.click(screen.getByRole('menuitem', { name: 'Topics' }));
     expect(onOpenManagement).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the bulk-add wizard from the menu for owners', async () => {
+    const onBulkAdd = vi.fn();
+    renderMenu(true, vi.fn(), onBulkAdd);
+    await userEvent.click(screen.getByRole('button', { name: 'More dashboard actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Bulk add' }));
+    expect(onBulkAdd).toHaveBeenCalledTimes(1);
+  });
+
+  it('omits Bulk add for non-owners or without a handler', async () => {
+    renderMenu(false, vi.fn(), vi.fn());
+    await userEvent.click(screen.getByRole('button', { name: 'More dashboard actions' }));
+    expect(screen.queryByRole('menuitem', { name: 'Bulk add' })).toBeNull();
   });
 });

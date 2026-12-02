@@ -307,6 +307,8 @@ export type PresetPreviewRequest = {
   slot_sources?: Record<string, string[]>;
   /** Sources placed into preset slots by data shape when the caller does not name a slot; the server returns the ones it could not place as `unplaced_source_ids`. */
   auto_source_ids?: string[];
+  /** Localized gadget label per data shape (e.g. `news`) for the auto preset; send the same map on preview and apply. */
+  auto_slot_labels?: Record<string, string>;
   target_dashboard_id?: string | null;
 };
 
@@ -318,6 +320,8 @@ export type PresetPreview = {
   slots: {
     slot_id: string;
     renderer: string;
+    /** Gadget title the slot will get; null when the renderer's display name is used. */
+    label?: string | null;
     source_ids: string[];
     scope: GadgetScope;
     filters: GadgetFilters;

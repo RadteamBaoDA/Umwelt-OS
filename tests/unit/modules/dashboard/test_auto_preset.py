@@ -223,3 +223,37 @@ def test_too_many_slots_has_stable_code() -> None:
     with pytest.raises(ValueError) as info:
         build_auto_preset(sources)
     assert getattr(info.value, "code", None) == "too_many_auto_slots"
+
+
+def test_localized_labels_replace_shape_labels() -> None:
+    """Supplied shape labels replace the English defaults and keep the numbering suffix."""
+    plan = build_auto_preset(
+        [_source(1, "bbc", "BBC"), _source(3, "nvd", "NVD")],
+        {"news": "Tin tức", "event": "Sự kiện"},
+    )
+    assert [slot.label for slot in plan.preset.slots] == ["Tin tức", "Sự kiện"]
+    many = [_source(i, "bbc", f"N{i}") for i in range(1, 70)]
+    numbered = build_auto_preset(many[:40], {"news": "Tin tức"}).preset.slots
+    assert [slot.label for slot in numbered] == ["Tin tức 1", "Tin tức 2"]
+
+
+def test_missing_label_falls_back_to_default() -> None:
+    """A shape without a supplied label keeps the English default."""
+    plan = build_auto_preset([_source(1, "bbc", "BBC")], {"event": "Sự kiện"})
+    assert plan.preset.slots[0].label == "News"
+
+
+def test_preview_request_bounds_slot_labels() -> None:
+    """Slot labels are bounded: at most 16 entries, 40 characters each, non-empty."""
+    PresetPreviewRequest(auto_slot_labels={"news": "Tin tức"})
+    with pytest.raises(ValidationError):
+        PresetPreviewRequest(auto_slot_labels={"news": "x" * 41})
+    with pytest.raises(ValidationError):
+        PresetPreviewRequest(auto_slot_labels={f"s{i}": "x" for i in range(17)})
+
+
+def test_preview_slot_carries_label() -> None:
+    """The preview slot exposes the label the gadget will get, so labels are part of the fingerprint."""
+    slot = gadgets.PresetSlot("news_feed_news_1", "news_feed", "Tin tức")
+    preview = _presets._preview_preset_slot(slot, [], {})
+    assert preview["label"] == "Tin tức"
