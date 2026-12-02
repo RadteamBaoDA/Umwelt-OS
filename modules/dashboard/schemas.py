@@ -413,8 +413,11 @@ class PresetPreviewRequest(StrictConfiguration):
     )
     auto_source_ids: list[UUID] = Field(default_factory=list, max_length=64)
     # Localized gadget labels keyed by data shape (e.g. "news"); used only by the auto preset.
+    # Keys must be known shapes and values are stripped then non-blank; the shape check lives in
+    # gadgets.build_auto_preset because this module cannot import the gadget catalog (import cycle).
     auto_slot_labels: dict[
-        Annotated[str, Field(max_length=32)], Annotated[str, Field(min_length=1, max_length=40)]
+        Annotated[str, Field(max_length=32)],
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)],
     ] = Field(default_factory=dict, max_length=16)
     target_dashboard_id: UUID | None = None
 
@@ -438,6 +441,7 @@ class PresetApplyRequest(PresetPreviewRequest):
 
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     mode: Literal["create", "replace", "append"] = "create"
+    # Dashboard name on create, group name on append (preset label if omitted); replace renames.
     name: Name | None = None
     expected_revision: Revision | None = None
     replace_confirmed: StrictBool = False

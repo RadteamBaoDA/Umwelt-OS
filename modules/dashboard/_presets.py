@@ -346,7 +346,7 @@ async def _resolve_preset(
     """Resolve a preset id and request into ``(preset, slot_sources, unplaced_source_ids)``.
 
     Static presets come from the catalog with ``payload.slot_sources`` as the mapping; they reject
-    ``auto_source_ids``. The ``auto`` preset is built per request from ``payload.auto_source_ids``:
+    ``auto_source_ids`` and ``auto_slot_labels``. The ``auto`` preset is built per request from ``payload.auto_source_ids``:
     states are read in batches of 32 via ``_source_states``, and the mapping comes from
     ``gadgets.build_auto_preset``. Ids with no readable state, non-active sources and located-only sources are unplaced,
     sorted by ``str`` so the fingerprint does not depend on input order. Raises ``ValueError`` for
@@ -355,6 +355,8 @@ async def _resolve_preset(
     if preset_id != gadgets.AUTO_PRESET_ID:
         if payload.auto_source_ids:
             raise ValueError("auto_source_ids is only accepted by the auto preset")
+        if payload.auto_slot_labels:
+            raise ValueError("auto_slot_labels is only accepted by the auto preset")
         return gadgets.dashboard_preset(preset_id), dict(payload.slot_sources), []
     if not payload.auto_source_ids:
         raise ValueError("auto preset requires auto_source_ids")
@@ -779,7 +781,7 @@ async def apply_preset(
     group_position = max(group_positions, default=-1) + 1 if payload.mode == "append" else 0
     group = DashboardGroup(
         dashboard_id=dashboard.id,
-        name=current["name"],
+        name=payload.name or current["name"],
         position=group_position,
         is_overview=payload.mode != "append",
     )

@@ -991,8 +991,17 @@ def build_auto_preset(
     no routable shape go to ``unplaced``. Output is independent of input order. Slots follow route order,
     then chunk number. Raises ``GadgetConfigError`` (a ``ValueError``, code ``too_many_auto_slots``) when more than
     ``MAX_AUTO_SLOTS`` gadgets would be created. ``labels`` optionally localizes the shape labels (see
-    ``_auto_group_slots``); it only affects slot labels, never grouping.
+    ``_auto_group_slots``); it only affects slot labels, never grouping. Raises ``GadgetConfigError``
+    (code ``unknown_auto_label_shape``) when a label key is not in ``AUTO_SHAPE_LABELS``.
     """
+    # Reject label keys that name no auto route, so a typo cannot silently fall back to English.
+    unknown_labels = sorted(set(labels or {}) - set(AUTO_SHAPE_LABELS))
+    if unknown_labels:
+        raise GadgetConfigError(
+            f"auto_slot_labels has unknown shape keys: {', '.join(unknown_labels)}",
+            code="unknown_auto_label_shape",
+            field="auto_slot_labels",
+        )
     groups: dict[DataShape, list[AutoSource]] = {}
     unplaced: list[AutoSource] = []
     for source in sorted(sources, key=_auto_sort_key):

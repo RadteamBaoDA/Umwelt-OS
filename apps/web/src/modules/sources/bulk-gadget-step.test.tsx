@@ -97,6 +97,7 @@ describe('BulkGadgetStep', () => {
         auto_source_ids: ['a', 'b'],
         target_dashboard_id: 'd1',
         mode: 'append',
+        name: expect.any(String),
         expected_revision: 3,
         preview_fingerprint: 'f'.repeat(64),
       }),

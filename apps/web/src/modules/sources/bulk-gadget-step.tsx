@@ -113,7 +113,8 @@ function gadgetFailure(error: unknown): GadgetFailure {
  * Preview/apply state of the gadget step: the current plan, the last failure, and the two mutations. The preview targets
  * the active dashboard only in append mode; a new dashboard is requested with a null target. Apply sends the plan's own
  * request, fingerprint and revision. A stale fingerprint or revision (`changed`) drops the plan so Apply cannot resend it,
- * and refetches the target dashboard so the re-preview picks up its current revision. On success the dashboard queries
+ * and refetches the target dashboard so the re-preview picks up its current revision. Apply always sends the owner-locale
+ * `name`, which the server uses for the new dashboard (create) or the new group (append). On success the dashboard queries
  * are refreshed and the dashboard id is reported.
  *
  * @param sourceIds Collected source ids the gadgets are built from.
@@ -164,7 +165,8 @@ function useGadgetMutations(
           ...current.request,
           preview_fingerprint: current.preview.preview_fingerprint,
           mode: current.mode,
-          name: current.mode === 'create' ? t('starter.gadgetsDashboardName') : null,
+          // Owner-locale name: the new dashboard in create mode, the new group in append mode.
+          name: t('starter.gadgetsDashboardName'),
           // The revision the server fingerprinted; the cached prop is only a fallback for older previews.
           expected_revision: current.mode === 'append' ? (current.preview.target_revision ?? current.revision) : current.revision,
         },

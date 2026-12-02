@@ -257,3 +257,125 @@ def test_preview_slot_carries_label() -> None:
     slot = gadgets.PresetSlot("news_feed_news_1", "news_feed", "Tin tức")
     preview = _presets._preview_preset_slot(slot, [], {})
     assert preview["label"] == "Tin tức"
+
+
+def test_auto_slot_labels_reject_unknown_shape() -> None:
+    """A label keyed by a shape that no auto route knows is a ValueError with a stable code."""
+    with pytest.raises(ValueError) as info:
+        build_auto_preset([_source(1, "bbc", "BBC")], {"bogus": "X"})
+    assert getattr(info.value, "code", None) == "unknown_auto_label_shape"
+
+
+def test_auto_slot_labels_strip_and_reject_blank_values() -> None:
+    """Label values are stripped at the request boundary; blank or whitespace-only values are rejected."""
+    payload = PresetPreviewRequest(auto_slot_labels={"news": "  Tin tức  "})
+    assert payload.auto_slot_labels == {"news": "Tin tức"}
+    with pytest.raises(ValidationError):
+        PresetPreviewRequest(auto_slot_labels={"news": "   "})
+    with pytest.raises(ValidationError):
+        PresetPreviewRequest(auto_slot_labels={"news": ""})
+
+
+def test_auto_slot_labels_keep_bounds() -> None:
+    """Over-long label values and more than 16 label entries are still rejected."""
+    with pytest.raises(ValidationError):
+        PresetPreviewRequest(auto_slot_labels={"news": "x" * 41})
+    too_many = {f"k{index}": "v" for index in range(17)}
+    with pytest.raises(ValidationError):
+        PresetPreviewRequest(auto_slot_labels=too_many)
+
+
+async def test_resolve_static_rejects_auto_labels() -> None:
+    """A static preset id combined with auto_slot_labels is a ValueError, like auto_source_ids."""
+    payload = PresetPreviewRequest(auto_slot_labels={"news": "Tin"})
+    with pytest.raises(ValueError, match="auto_slot_labels"):
+        await _presets._resolve_preset(
+            AsyncMock(), "technology", payload, scope=None, multi_workspace_enabled=False
+        )
+
+
+class _RecordingSession:
+    """Minimal AsyncSession stand-in: counts answer 0 and every added ORM object is kept for inspection."""
+
+    def __init__(self) -> None:
+        self.added: list[Any] = []
+
+    async def scalar(self, *_args: Any, **_kwargs: Any) -> int:
+        """Return 0 for every count query."""
+        return 0
+
+    def add(self, obj: Any) -> None:
+        """Record one object the apply path adds."""
+        self.added.append(obj)
+
+    def add_all(self, objs: Sequence[Any]) -> None:
+        """Record several objects the apply path adds."""
+        self.added.extend(objs)
+
+    async def flush(self) -> None:
+        """No-op: ids are not needed when every placement step is stubbed out."""
+
+
+@pytest.mark.parametrize(
+    ("payload_name", "expected"),
+    [("Mein tab", "Mein tab"), (None, "Quick add")],
+)
+async def test_append_group_name_uses_payload_name_then_preset_label(
+    monkeypatch: pytest.MonkeyPatch, payload_name: str | None, expected: str
+) -> None:
+    """Append names its new group from the localized payload name, falling back to the preset label."""
+    from modules.dashboard.models import DashboardGroup
+    from modules.dashboard.schemas import PresetApplyRequest
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def _fence(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    dashboard = SimpleNamespace(id=UUID(int=500), revision=5)
+    preset = gadgets.DashboardPreset(AUTO_PRESET_ID, "Quick add", "purpose", ())
+    monkeypatch.setattr(_presets, "_admit", _fence)
+    monkeypatch.setattr(_presets, "_actor", lambda _scope: 1)
+    monkeypatch.setattr(_presets, "_lock_owner_creation_quota", _noop)
+    monkeypatch.setattr(_presets, "_resolve_preset", AsyncMock(return_value=(preset, {}, [])))
+    monkeypatch.setattr(_presets, "_lock_and_check_preset_sources", _noop)
+    monkeypatch.setattr(_presets, "_lock_dashboard", AsyncMock(return_value=dashboard))
+    monkeypatch.setattr(_presets, "_check_revision", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        _presets,
+        "preview_preset",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                model_dump=lambda mode="python": {
+                    "preview_fingerprint": "a" * 64,
+                    "name": "Quick add",
+                    "slots": [],
+                }
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        _presets, "_prepare_apply_target", AsyncMock(return_value=(dashboard, 6, [0]))
+    )
+    monkeypatch.setattr(_presets, "commit_with_replay", _noop)
+    monkeypatch.setattr(_presets, "_dashboard_read", AsyncMock(return_value=None))
+    monkeypatch.setattr(_presets, "make_dashboard_change", lambda *_a, **_k: None)
+    session = _RecordingSession()
+    payload = PresetApplyRequest(
+        preview_fingerprint="a" * 64,
+        mode="append",
+        name=payload_name,
+        target_dashboard_id=dashboard.id,
+        expected_revision=5,
+        auto_source_ids=[UUID(int=1)],
+    )
+    await _presets.apply_preset(
+        session,  # type: ignore[arg-type]
+        AUTO_PRESET_ID,
+        payload,
+        scope=SimpleNamespace(workspace_id=UUID(int=9)),  # type: ignore[arg-type]
+        multi_workspace_enabled=False,
+    )
+    groups = [obj for obj in session.added if isinstance(obj, DashboardGroup)]
+    assert [group.name for group in groups] == [expected]
