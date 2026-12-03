@@ -10,7 +10,7 @@ import type { BuiltinSource } from './api';
 vi.mock('@/core/app-shell/workspace-shell', () => ({ useWorkspaceSession: () => ({ csrfToken: 'c' }) }));
 const api = vi.hoisted(() => ({
   listBuiltinSources: vi.fn(),
-  listSources: vi.fn(),
+  listAllSources: vi.fn(),
   getConnectorCatalog: vi.fn(),
   enableBuiltinSource: vi.fn(),
   createScopedSource: vi.fn(),
@@ -75,7 +75,7 @@ async function keepOnly(keep: string[]) {
 
 beforeEach(() => {
   Object.values(api).forEach((mock) => mock.mockReset());
-  api.listSources.mockResolvedValue({ items: [], next_cursor: null });
+  api.listAllSources.mockResolvedValue({ items: [], next_cursor: null });
   api.getConnectorCatalog.mockResolvedValue([]);
   api.listBuiltinSources.mockResolvedValue([
     row('hn_top'),
@@ -142,7 +142,7 @@ describe('StarterPackWizard', () => {
   });
 
   it('treats a legacy built-in TVMaze source with another name as already added', async () => {
-    api.listSources.mockResolvedValue({
+    api.listAllSources.mockResolvedValue({
       items: [{ id: 's1', provider: 'tvmaze_schedule', name: 'TVMaze schedule', status: 'active' }],
       next_cursor: null,
     });
@@ -151,8 +151,26 @@ describe('StarterPackWizard', () => {
     await waitFor(() => expect(box.getAttribute('aria-checked')).toBe('false'));
   });
 
+  it('ignores the source page infinite-query cache that shares the list key', async () => {
+    // The Sources page caches `sourceKeys.list` as infinite pages ({ pages }); the wizard must not read that shape.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const source = { id: 's9', provider: 'arxiv', name: 'My papers', status: 'active' };
+    client.setQueryData(['sources', 'list'], { pages: [{ items: [source], next_cursor: null }], pageParams: [undefined] });
+    api.listAllSources.mockResolvedValue({ items: [source], next_cursor: null });
+    api.getConnectorConfiguration.mockResolvedValue({ configuration: { arxiv_category: 'cs.AI' } });
+    render(
+      <QueryClientProvider client={client}>
+        <NextIntlClientProvider locale="en-US" messages={{ sources: getCatalog('en-us', 'sources') }}>
+          <StarterPackWizard onClose={() => undefined} onChanged={() => undefined} />
+        </NextIntlClientProvider>
+      </QueryClientProvider>,
+    );
+    const box = await screen.findByRole('checkbox', { name: 'Add arXiv papers' });
+    await waitFor(() => expect(box.getAttribute('aria-checked')).toBe('false'));
+  });
+
   it('treats a renamed source with the same identifying config as already added', async () => {
-    api.listSources.mockResolvedValue({
+    api.listAllSources.mockResolvedValue({
       items: [{ id: 's9', provider: 'arxiv', name: 'My papers', status: 'active' }],
       next_cursor: null,
     });
@@ -164,7 +182,7 @@ describe('StarterPackWizard', () => {
   });
 
   it('keeps Next disabled while the configuration query is pending and unselects a renamed added source once it resolves', async () => {
-    api.listSources.mockResolvedValue({
+    api.listAllSources.mockResolvedValue({
       items: [{ id: 's9', provider: 'arxiv', name: 'My papers', status: 'active' }],
       next_cursor: null,
     });
@@ -180,7 +198,7 @@ describe('StarterPackWizard', () => {
   });
 
   it('matches a renamed weather source whose stored coordinates are strings or rounded floats', async () => {
-    api.listSources.mockResolvedValue({
+    api.listAllSources.mockResolvedValue({
       items: [{ id: 's7', provider: 'open_meteo', name: 'Home weather', status: 'active' }],
       next_cursor: null,
     });
@@ -193,7 +211,7 @@ describe('StarterPackWizard', () => {
   });
 
   it('does not treat the same provider with a different config as added', async () => {
-    api.listSources.mockResolvedValue({
+    api.listAllSources.mockResolvedValue({
       items: [{ id: 's9', provider: 'arxiv', name: 'arXiv', status: 'active' }],
       next_cursor: null,
     });

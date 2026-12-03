@@ -19,7 +19,7 @@ import {
   getConnectorConfiguration,
   intervalBelowMinimum,
   listBuiltinSources,
-  listSources,
+  listAllSources,
   sourceKeys,
   type BuiltinSource,
   type ConnectorCatalogEntry,
@@ -603,10 +603,15 @@ function useStarterRun(
   return { statuses, runItems, running, sourceIds, begin, retry };
 }
 
-/** The three queries behind the wizard: server built-ins, the owner's existing sources, and the connector catalog (cached 5 min, used for interval floors). */
+/**
+ * The three queries behind the wizard: server built-ins, the owner's existing sources, and the connector catalog (cached
+ * 5 min, used for interval floors). Existing sources use the flat all-pages `sourceKeys.listAll` query: the Sources page
+ * caches `sourceKeys.list` as infinite pages (`{ pages }`), so reading that key here would see no `items` and treat every
+ * scoped row as new. `listAll` is nested under `list`, so list invalidation still refreshes it.
+ */
 function useStarterSources() {
   const builtins = useQuery({ queryKey: connectorKeys.builtins, queryFn: ({ signal }) => listBuiltinSources(signal) });
-  const existing = useQuery({ queryKey: sourceKeys.list, queryFn: () => listSources() });
+  const existing = useQuery({ queryKey: sourceKeys.listAll, queryFn: () => listAllSources() });
   const catalog = useQuery({
     queryKey: connectorKeys.catalog,
     queryFn: ({ signal }) => getConnectorCatalog(signal),
