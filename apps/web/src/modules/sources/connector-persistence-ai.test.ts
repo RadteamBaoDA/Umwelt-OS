@@ -18,6 +18,7 @@ function ctxFor(sourceId: string, aiOptions: Flags, stored: Flags) {
     name: 'x',
     provider: 'rss',
     aiOptions,
+    setAiOptions: vi.fn(),
     storedAiOptionsRef: { current: stored },
     sourceGenerationRef: { current: 0 },
     setSourceGeneration: vi.fn(),
@@ -67,5 +68,23 @@ describe('ensureSource AI switches', () => {
     const { ctx } = ctxFor('s1', both, both);
     await ensureSource(ctx, token);
     expect(api.updateSourceAiOptions).not.toHaveBeenCalled();
+  });
+
+  it('adopts the stored flags from the create response so later edits patch only real changes', async () => {
+    const stored = { graph_enabled: false, rag_index_enabled: false };
+    api.createConnectorSource.mockResolvedValue({ id: 's1', generation: 1, ...stored });
+    const { ctx, draft } = ctxFor('', {}, {});
+    await ensureSource(ctx, token);
+    expect(draft.setAiOptions).toHaveBeenCalledWith(stored);
+    expect(draft.storedAiOptionsRef.current).toEqual(stored);
+
+    const baseline = draft.storedAiOptionsRef.current;
+    const same = ctxFor('s1', { rag_index_enabled: false }, baseline);
+    await ensureSource(same.ctx, token);
+    expect(api.updateSourceAiOptions).not.toHaveBeenCalled();
+
+    const graphOn = ctxFor('s1', { ...stored, graph_enabled: true }, baseline);
+    await ensureSource(graphOn.ctx, token);
+    expect(api.updateSourceAiOptions).toHaveBeenCalledWith('s1', { graph_enabled: true }, 'c', expect.anything());
   });
 });

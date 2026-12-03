@@ -201,7 +201,8 @@ export async function reloadServerConfiguration(ctx: EditorContext) {
  * Creates a connector source on first save when necessary and returns its source identifier. For an existing source it
  * PATCHes the graph/RAG switches when the draft differs from what the server holds (only the changed keys), so a switch
  * edited after creation is not dropped; the stored baseline advances only after the PATCH succeeds.
- * On first create it sends only the switches the owner touched (the `draft.aiOptions` keys); the server defaults the rest.
+ * On first create it sends only the switches the owner touched (the `draft.aiOptions` keys); the server defaults the rest,
+ * and the draft's `aiOptions` and the stored baseline then adopt the flags the create response reports.
  *
  * @throws Whatever the create or update request throws; the caller publishes the failure.
  */
@@ -231,7 +232,11 @@ export async function ensureSource(ctx: EditorContext, token: RequestToken): Pro
     draft.aiOptions,
   );
   if (!ctx.requests.requestIsCurrent(token)) throw new DOMException('editor_closed', 'AbortError');
-  draft.storedAiOptionsRef.current = draft.aiOptions;
+  // Adopt what the server stored (it applies data-kind defaults to untouched switches), so the switches stop
+  // reading "mixed" and a later edit PATCHes only a real difference.
+  const storedFlags = { graph_enabled: created.graph_enabled, rag_index_enabled: created.rag_index_enabled };
+  draft.storedAiOptionsRef.current = storedFlags;
+  draft.setAiOptions(storedFlags);
   draft.sourceGenerationRef.current = created.generation;
   draft.setSourceGeneration(created.generation);
   draft.setSourceId(created.id);
