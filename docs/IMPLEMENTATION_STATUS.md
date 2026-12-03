@@ -1,4 +1,22 @@
 <!-- scheduled-tasks-phase1-status:start -->
+## 2026-12-03 - RAG and knowledge-graph defaults by source kind, branch feature/rag-graph-defaults
+
+Spec `docs/superpowers/specs/2026-12-03-rag-graph-defaults-design.md`, plan `docs/superpowers/plans/2026-12-03-rag-graph-defaults.md`.
+
+Delivered:
+- `source_ai_defaults(provider)` (`modules/connectors/ai_defaults.py`) owns the defaults for a new built-in: `news` RAG on and graph on; `event` RAG on and graph off; `measurement` both off. A provider outside the catalog is on/on unless it is in `MEASUREMENT_PROVIDER_IDS` (`open_meteo`), which is off/off.
+- Built-in enable applies that default when a flag is omitted; an explicit value wins; re-enabling an existing source keeps its stored flags. The built-in catalog row carries `default_rag_index_enabled` and `default_graph_enabled`.
+- Turning RAG off now stops vector retrieval: `_vector_ids` requires `rag_index_enabled` and no `skip_embedding`, like `eligible_chunks`. Keyword (full-text) search is unchanged and still returns such a source.
+- Turning graph off then on resumes extraction: entity and timeline `schedule_extraction_work` return `blocked`/`graph_disabled` rows to `pending`. Rows blocked for other reasons stay blocked.
+- Web: one `SourceAiSwitches` control. The built-in add form and the custom connector editor show the two switches; the built-in form sends only flags the owner touched; the bulk-add shared block shows untouched switches as "default per source type". Saving an existing custom source PATCHes changed flags.
+
+Not delivered:
+- Custom connectors (RSS, web, REST, native providers added through the connector editor) still start with graph off and RAG on, as before this branch. The create call is `POST /api/v1/sources` in `modules/sources`, whose `SourceCreate` defaults stay on/on; the same gap covers the generic sources route, the agent tool and the scoped starter-pack item. Applying the kind default there needs an owner decision.
+- The unread `FreeProviderSpec.skip_embedding` field stays: GitNexus rated `_finalize_spec` CRITICAL, and the removal has no behaviour value.
+- Existing sources are not migrated or re-indexed.
+
+Evidence on `513a44a7`: `pytest tests/unit` 8541 passed, 2 skipped, 3 failed; Vitest 293 files, 1980 passed; tsc, eslint, Prettier, `gen:api:check`, lint-imports (3 kept), mypy (connectors, search, knowledge, timeline) clean. The 3 failures are `tests/unit/test_provider_docs_inventory.py`: `telegram_public` is missing from `docs/provider-catalog.md` / `docs/free-sources.md`; this branch changes neither those files nor the catalog. One Opus whole-branch review (three Important findings, fixed or stopped at the stopgap above) and one scoped re-review. Not run: the vector SQL against a real database, browser check, Playwright, Docker integration.
+
 ## 2026-12-01 - Bulk add datasources and gadgets with templates, branch feature/bulk-add-templates
 
 Spec `docs/superpowers/specs/2026-12-01-bulk-add-templates-design.md`, plan `docs/superpowers/plans/2026-12-01-bulk-add-templates.md`. Starter wizard gains a template picker (12 keyless code-defined templates, new Security/Hazards/World/Science/Markets), free pick of keyless built-ins, and one shared-settings block (interval clamped to provider floor, max items, keywords, max age, graph/RAG for built-ins). Existing sources are skipped (no enable call; paused stay paused and are left out of gadgets); enables run sequentially. Backend `auto` preset (`auto_source_ids`, max 64) groups sources by (renderer, primary shape), one gadget per measurement source, chunked at max_sources, max 16 slots, unplaced ids reported; reuses fingerprinted preview → apply (create/append). Gadget step previews, shows warnings, applies, re-previews on drift, disables Apply on cap 409s, and switches to a new dashboard. Evidence: dashboard pytest 315 passed; web vitest (sources + dashboard) 862 passed; tsc, eslint, ruff, mypy clean. Not run: browser check against the live dev app (enabling sources triggers live provider fetches; needs owner approval), Playwright, Docker.
@@ -37,7 +55,7 @@ Collection started 2026-11-24 about 12:00Z with 53 sources; one test fetch faile
 
 The end-to-end dry run passed: `report-20261124T125052Z.json`, dataset real, 2971 chunks indexed, rerank applied, 6/6 completed. The dry-run snapshot has been deleted.
 
-Product finding: the web UI creates built-in, wizard and starter-pack sources with `rag_index_enabled=false`, and the owner opts in per source. So hybrid (semantic) search never covers collected data by default; chat reaches it only through `query_collected_data`. Owner decision pending on the default.
+Product finding: the web UI creates built-in, wizard and starter-pack sources with `rag_index_enabled=false`, and the owner opts in per source. So hybrid (semantic) search never covers collected data by default; chat reaches it only through `query_collected_data`. Owner decision pending on the default. (Superseded: see the 2026-12-03 entry; RAG already defaulted to on by then, and defaults now follow the source kind.)
 
 Runbook after 7 days:
 1. `./scripts/eval-collect.ps1 -Task snapshot`
