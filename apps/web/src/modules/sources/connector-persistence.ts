@@ -11,9 +11,11 @@ import {
   saveConnectorConfiguration,
   selectMonotonicConnectorConfiguration,
   sourceKeys,
+  updateSourceAiOptions,
   updateSourceStatus,
   validateDraftConnector,
   type CollectionRequest,
+  type SourceAiOptions,
 } from './api';
 import { clearOutcome, failureCodeOf, publishFailure, type EditorContext } from './connector-editor-context';
 import { errorText, genericProviderIds } from './connector-editor-model';
@@ -195,10 +197,26 @@ export async function reloadServerConfiguration(ctx: EditorContext) {
   }
 }
 
-/** Creates a connector source on first save when necessary and returns its source identifier. */
+/**
+ * Creates a connector source on first save when necessary and returns its source identifier. For an existing source it
+ * PATCHes the graph/RAG switches when the draft differs from what the server holds (only the changed keys), so a switch
+ * edited after creation is not dropped; the stored baseline advances only after the PATCH succeeds.
+ *
+ * @throws Whatever the create or update request throws; the caller publishes the failure.
+ */
 export async function ensureSource(ctx: EditorContext, token: RequestToken): Promise<string> {
   const { draft, currentEntry } = ctx;
-  if (draft.sourceId) return draft.sourceId;
+  if (draft.sourceId) {
+    const stored = draft.storedAiOptionsRef.current;
+    const patch: Partial<SourceAiOptions> = {};
+    if (draft.aiOptions.graph_enabled !== stored.graph_enabled) patch.graph_enabled = draft.aiOptions.graph_enabled;
+    if (draft.aiOptions.rag_index_enabled !== stored.rag_index_enabled) patch.rag_index_enabled = draft.aiOptions.rag_index_enabled;
+    if (Object.keys(patch).length > 0) {
+      await updateSourceAiOptions(draft.sourceId, patch, ctx.csrfToken, token.controller.signal);
+      draft.storedAiOptionsRef.current = { ...stored, ...patch };
+    }
+    return draft.sourceId;
+  }
   if (!draft.name.trim()) throw new Error('source_name_required');
   const sourceType = currentEntry?.source_type;
   if (!sourceType || sourceType === 'manual') throw new Error('provider_source_type_unavailable');
@@ -211,6 +229,7 @@ export async function ensureSource(ctx: EditorContext, token: RequestToken): Pro
     draft.aiOptions,
   );
   if (!ctx.requests.requestIsCurrent(token)) throw new DOMException('editor_closed', 'AbortError');
+  draft.storedAiOptionsRef.current = draft.aiOptions;
   draft.sourceGenerationRef.current = created.generation;
   draft.setSourceGeneration(created.generation);
   draft.setSourceId(created.id);

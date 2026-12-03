@@ -1,0 +1,65 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+const api = vi.hoisted(() => ({
+  createConnectorSource: vi.fn(),
+  updateSourceAiOptions: vi.fn(),
+}));
+vi.mock('./api', async (original) => ({ ...(await original<typeof import('./api')>()), ...api }));
+
+import { ensureSource } from './connector-persistence';
+import type { EditorContext } from './connector-editor-context';
+
+type Flags = { graph_enabled: boolean; rag_index_enabled: boolean };
+
+/** Builds the minimal editor context `ensureSource` reads; `sourceId` empty means a new draft. */
+function ctxFor(sourceId: string, aiOptions: Flags, stored: Flags) {
+  const draft = {
+    sourceId,
+    name: 'x',
+    provider: 'rss',
+    aiOptions,
+    storedAiOptionsRef: { current: stored },
+    sourceGenerationRef: { current: 0 },
+    setSourceGeneration: vi.fn(),
+    setSourceId: vi.fn(),
+    setNotice: vi.fn(),
+  };
+  const ctx = {
+    draft,
+    currentEntry: { source_type: 'rss' },
+    csrfToken: 'c',
+    t: (k: string) => k,
+    onChanged: vi.fn(),
+    requests: { requestIsCurrent: () => true },
+  } as unknown as EditorContext;
+  return { ctx, draft };
+}
+const token = { controller: new AbortController() } as never;
+
+beforeEach(() => {
+  api.createConnectorSource.mockReset().mockResolvedValue({ id: 's1', generation: 1 });
+  api.updateSourceAiOptions.mockReset().mockResolvedValue({});
+});
+
+describe('ensureSource AI switches', () => {
+  it('passes an unticked RAG switch to the create call', async () => {
+    const { ctx } = ctxFor('', { graph_enabled: false, rag_index_enabled: false }, { graph_enabled: false, rag_index_enabled: true });
+    await ensureSource(ctx, token);
+    expect(api.createConnectorSource.mock.calls[0][5]).toEqual({ graph_enabled: false, rag_index_enabled: false });
+  });
+
+  it('updates an existing source only with the flags that changed', async () => {
+    const both = { graph_enabled: true, rag_index_enabled: true };
+    const { ctx, draft } = ctxFor('s1', { ...both, rag_index_enabled: false }, both);
+    await ensureSource(ctx, token);
+    expect(api.updateSourceAiOptions).toHaveBeenCalledWith('s1', { rag_index_enabled: false }, 'c', expect.anything());
+    expect(draft.storedAiOptionsRef.current.rag_index_enabled).toBe(false);
+  });
+
+  it('does not update an existing source whose flags are unchanged', async () => {
+    const both = { graph_enabled: true, rag_index_enabled: true };
+    const { ctx } = ctxFor('s1', both, both);
+    await ensureSource(ctx, token);
+    expect(api.updateSourceAiOptions).not.toHaveBeenCalled();
+  });
+});

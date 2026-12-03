@@ -64,12 +64,15 @@ function useDraftFields(source: Source | null | undefined) {
   const initialProvider = initialProviderOf(source);
   const [provider, setProvider] = useState<Provider>(initialProvider);
   const [name, setName] = useState(source?.name ?? '');
-  const [aiOptions, setAiOptions] = useState<SourceAiOptions>({
-    // Custom connectors are not in the built-in catalog, so new drafts start with both switches on; an existing source
-    // always keeps its stored switches.
-    graph_enabled: source?.graph_enabled ?? true,
+  // Stopgap: the create endpoint (modules/sources) still defaults omitted flags to on, so a new draft sends graph off
+  // explicitly, as before data-kind defaults; an existing source always keeps its stored switches.
+  const initialAiOptions: SourceAiOptions = {
+    graph_enabled: source?.graph_enabled ?? false,
     rag_index_enabled: source?.rag_index_enabled ?? true,
-  });
+  };
+  const [aiOptions, setAiOptions] = useState<SourceAiOptions>(initialAiOptions);
+  /** Flags the server holds for this source: initial source values, then whatever the last create/update persisted. */
+  const storedAiOptionsRef = useRef<SourceAiOptions>(initialAiOptions);
   const [sourceId, setSourceId] = useState(source?.id ?? '');
   const [sourceGeneration, setSourceGeneration] = useState(source?.generation ?? 0);
   const [draftConfiguration, setConfiguration] = useState<ConnectorConfig>(() => defaultConfiguration(initialProvider));
@@ -97,6 +100,7 @@ function useDraftFields(source: Source | null | undefined) {
     setName,
     aiOptions,
     setAiOptions,
+    storedAiOptionsRef,
     sourceId,
     setSourceId,
     sourceGeneration,
