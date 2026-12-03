@@ -30,6 +30,7 @@ from core.realtime import commit_with_replay, make_source_change
 from core.workspaces.dependencies import require_workspace_read, require_workspace_write
 from core.workspaces.schemas import AccessFence, WorkspaceContext
 from modules.connectors import provider_terms, provisioning, registry, scheduler
+from modules.connectors.ai_defaults import source_ai_defaults
 from modules.connectors.backends import PROVIDER_SOURCE_TYPES
 from modules.connectors.provider_options import (
     ALL_OPTION_NAMES,
@@ -146,6 +147,9 @@ class BuiltinSourceRead(BaseModel):
     default_section: str | None = None
     # Hard floor for ``schedule_interval_minutes`` (the UI hides shorter choices; the API answers 422 below it).
     min_interval_minutes: int = 15
+    # Switch defaults for a newly created Source of this built-in's data kind (see ``source_ai_defaults``).
+    default_rag_index_enabled: bool
+    default_graph_enabled: bool
 
 
 class BuiltinEnableRequest(BaseModel):
@@ -153,7 +157,7 @@ class BuiltinEnableRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     declared_use: Literal["personal", "noncommercial", "commercial", "unknown"] = "personal"
-    # Optional owner switches; None keeps the Source's current value (new Sources default to on).
+    # Optional owner switches; None keeps the Source's current value (a new Source takes its data-kind default).
     graph_enabled: bool | None = None
     rag_index_enabled: bool | None = None
     realtime_mode: Literal["realtime", "near_realtime"] | None = None
@@ -455,6 +459,8 @@ def _read(
         else None,
         default_section=catalog.default if catalog else None,
         min_interval_minutes=min_interval_minutes(spec.id),
+        default_rag_index_enabled=source_ai_defaults(spec.id).rag_index_enabled,
+        default_graph_enabled=source_ai_defaults(spec.id).graph_enabled,
     )
 
 
@@ -724,8 +730,9 @@ async def _ensure_active_source(
 ) -> ConnectorSource:
     """Reuse the oldest Source (un-pausing it and applying explicit switches) or create it.
 
-    A new Source gets ``rag_index_enabled`` from the payload, defaulting to True; an existing
-    Source keeps its stored value unless the payload sends one. Steps 1-2 of the enable flow. Rolls back after the lookup, so the found ORM row is
+    A new Source takes ``graph_enabled`` and ``rag_index_enabled`` from the payload when sent, else
+    the ``source_ai_defaults`` of its provider's data kind; an existing Source keeps its stored
+    values unless the payload sends one. Steps 1-2 of the enable flow. Rolls back after the lookup, so the found ORM row is
     refreshed explicitly (lazy IO is illegal under asyncio). 409 when the resulting Source
     is not active.
     """
@@ -741,10 +748,16 @@ async def _ensure_active_source(
                 type=PROVIDER_SOURCE_TYPES[provider],
                 name=payload.name or spec.label,
                 provider=provider,
-                graph_enabled=bool(payload.graph_enabled),
-                # New collected data is RAG-indexed by default; an explicit owner value always wins.
+                # An explicit owner value always wins; otherwise the data kind decides (measurement: off).
+                graph_enabled=(
+                    payload.graph_enabled
+                    if payload.graph_enabled is not None
+                    else source_ai_defaults(provider).graph_enabled
+                ),
                 rag_index_enabled=(
-                    payload.rag_index_enabled if payload.rag_index_enabled is not None else True
+                    payload.rag_index_enabled
+                    if payload.rag_index_enabled is not None
+                    else source_ai_defaults(provider).rag_index_enabled
                 ),
             ),
             scope=scope,

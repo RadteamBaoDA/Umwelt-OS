@@ -7874,6 +7874,10 @@ export interface components {
              * @default []
              */
             data_shapes: ("news" | "measurement" | "event" | "located" | "messages" | "video" | "project_activity" | "weather" | "series" | "job" | "media")[];
+            /** Default Graph Enabled */
+            default_graph_enabled: boolean;
+            /** Default Rag Index Enabled */
+            default_rag_index_enabled: boolean;
             /** Default Section */
             default_section?: string | null;
             /** Eligibility */

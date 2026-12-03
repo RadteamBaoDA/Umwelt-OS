@@ -11,6 +11,7 @@ from fastapi import HTTPException
 
 from core.errors import DomainError
 from modules.connectors import builtins
+from modules.connectors.ai_defaults import source_ai_defaults
 from modules.connectors.backends import FIXED_SCOPE_PROVIDERS, PROVIDER_SOURCE_TYPES
 from modules.connectors.provider_specs import (
     BUILTIN_PROVIDERS,
@@ -54,6 +55,8 @@ class _World:
         self.row: Any = None
         self.created_name: str | None = None
         self.created_rag: bool | None = None
+        self.created_graph: bool | None = None
+        self.resume_patch: Any = None
         self.eligible = eligible
         self.stack = ExitStack()
 
@@ -75,11 +78,13 @@ class _World:
         def created(*a: Any, **_k: Any) -> Any:
             self.created_name = a[1].name
             self.created_rag = a[1].rag_index_enabled
+            self.created_graph = a[1].graph_enabled
             self.source = _source(self.provider)
             return orm()
 
         def resumed(*_a: Any, **_k: Any) -> Any:
             assert self.source is not None
+            self.resume_patch = _a[2]
             self.source = self.source.model_copy(
                 update={"status": "active", "generation": self.source.generation + 1}
             )
@@ -372,19 +377,88 @@ async def test_enable_uses_spec_default_when_nothing_saved() -> None:
 
 
 async def test_new_builtin_source_indexes_for_rag_by_default() -> None:
-    """A new built-in Source is created with RAG indexing on when the owner sends no explicit value."""
-    with _World("world_bank") as world:
-        await _enable("world_bank")
+    """A new news built-in Source is created with RAG indexing on when the owner sends no explicit value."""
+    with _World("tuoitre_news") as world:
+        await _enable("tuoitre_news")
     assert world.created_rag is True
 
 
 async def test_explicit_rag_off_on_new_builtin_source_is_kept() -> None:
     """An explicit rag_index_enabled=false from the owner still wins over the new default."""
-    with _World("world_bank") as world:
+    with _World("tuoitre_news") as world:
         await builtins.enable_builtin(
-            "world_bank", _session(), _request(), SCOPE, _RAW(rag_index_enabled=False)
+            "tuoitre_news", _session(), _request(), SCOPE, _RAW(rag_index_enabled=False)
         )  # type: ignore[arg-type]
     assert world.created_rag is False
+
+
+async def test_enable_new_news_builtin_without_flags_turns_rag_and_graph_on() -> None:
+    """A new news built-in gets both RAG indexing and graph extraction when the owner sends no flags."""
+    with _World("tuoitre_news") as world:
+        await _enable("tuoitre_news")
+    assert (world.created_rag, world.created_graph) == (True, True)
+
+
+async def test_enable_new_event_builtin_without_flags_turns_rag_on_graph_off() -> None:
+    """A new event built-in gets RAG indexing but not graph extraction by default."""
+    with _World("gdacs_rss") as world:
+        await _enable("gdacs_rss")
+    assert (world.created_rag, world.created_graph) == (True, False)
+
+
+async def test_enable_new_measurement_builtin_without_flags_turns_both_off() -> None:
+    """A new measurement built-in gets neither RAG indexing nor graph extraction by default."""
+    with _World("world_bank") as world:
+        await _enable("world_bank")
+    assert (world.created_rag, world.created_graph) == (False, False)
+
+
+async def test_enable_new_measurement_builtin_explicit_flags_win() -> None:
+    """Explicit owner switches turn both on for a measurement built-in (the owner's value wins)."""
+    with _World("world_bank") as world:
+        await builtins.enable_builtin(
+            "world_bank",
+            _session(),
+            _request(),
+            SCOPE,
+            _RAW(graph_enabled=True, rag_index_enabled=True),
+        )  # type: ignore[arg-type]
+    assert (world.created_rag, world.created_graph) == (True, True)
+
+
+async def test_enable_new_news_builtin_explicit_false_wins() -> None:
+    """Explicit owner switches turn both off for a news built-in (the owner's value wins)."""
+    with _World("tuoitre_news") as world:
+        await builtins.enable_builtin(
+            "tuoitre_news",
+            _session(),
+            _request(),
+            SCOPE,
+            _RAW(graph_enabled=False, rag_index_enabled=False),
+        )  # type: ignore[arg-type]
+    assert (world.created_rag, world.created_graph) == (False, False)
+
+
+async def test_reenable_existing_builtin_without_flags_keeps_stored_flags() -> None:
+    """Re-enabling a paused Source with no flags sends only the status change, leaving stored flags alone."""
+    with _World("tuoitre_news") as world:
+        world.source = _source("tuoitre_news", status="paused").model_copy(
+            update={"graph_enabled": False, "rag_index_enabled": False}
+        )
+        await _enable("tuoitre_news")
+    assert world.created_rag is None
+    assert world.resume_patch.model_dump(exclude_unset=True) == {"status": "active"}
+
+
+def test_builtin_read_carries_kind_defaults() -> None:
+    """Each built-in row reports the RAG and graph defaults for its data kind."""
+    for provider in ("tuoitre_news", "gdacs_rss", "world_bank"):
+        spec = get_provider_spec(provider)
+        assert spec is not None
+        row = builtins._read(spec, None, False)
+        expected = source_ai_defaults(provider)
+        assert row.default_rag_index_enabled is expected.rag_index_enabled
+        assert row.default_graph_enabled is expected.graph_enabled
 
 
 async def test_enable_names_new_source() -> None:
