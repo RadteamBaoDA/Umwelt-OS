@@ -442,7 +442,7 @@ function useBuiltinWizardState() {
   const [use, setUse] = useState<DeclaredUse>('personal');
   const [realtimeModeOverride, setRealtimeModeOverride] = useState<RealtimeMode | null>(null);
   const [optionValues, setOptionValues] = useState<BuiltinOptionValues>({});
-  // No row is picked yet; `pick` replaces these with the row's data-kind defaults before any enable call.
+  // No row is picked yet; `pick` resets this to `{}` (nothing touched), so the switches show the row's defaults.
   // Only switches the owner touched are held here; an absent flag is not sent, so the server applies its default.
   const [aiOptions, setAiOptions] = useState<Partial<SourceAiOptions>>({});
   const [error, setError] = useState<string | null>(null);
