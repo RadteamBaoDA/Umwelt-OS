@@ -54,8 +54,14 @@ async def create_source(
 
     No network I/O occurs; manual imports and personal health, home, Google, Notion, and Slack
     sources default to local-only. An optional captured fence rejects stale deferred configuration;
-    replay reuses the locked access fence without reacquiring earlier locks.
+    replay reuses the locked access fence without reacquiring earlier locks. Unset
+    ``graph_enabled`` / ``rag_index_enabled`` resolve via ``source_ai_defaults(payload.provider)``;
+    explicit values are kept.
     """
+    # Lazy import: connectors imports sources, so a module-level import would be circular.
+    from modules.connectors.public import source_ai_defaults
+
+    defaults = source_ai_defaults(payload.provider)
     access_fence = await _admit_source_scope(
         session,
         scope=scope,
@@ -79,8 +85,14 @@ async def create_source(
             "notion",
             "slack",
         },
-        graph_enabled=payload.graph_enabled,
-        rag_index_enabled=payload.rag_index_enabled,
+        graph_enabled=(
+            defaults.graph_enabled if payload.graph_enabled is None else payload.graph_enabled
+        ),
+        rag_index_enabled=(
+            defaults.rag_index_enabled
+            if payload.rag_index_enabled is None
+            else payload.rag_index_enabled
+        ),
     )
     session.add(source)
     await session.flush()

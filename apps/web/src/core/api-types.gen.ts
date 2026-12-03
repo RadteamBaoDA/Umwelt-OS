@@ -16180,22 +16180,19 @@ export interface components {
         /**
          * SourceCreate
          * @description Validate a source type and keep registered provider identity immutable at creation.
+         *
+         *     ``graph_enabled`` / ``rag_index_enabled`` left ``None`` take the provider data-kind default at
+         *     creation; an explicit bool always wins.
          */
         SourceCreate: {
-            /**
-             * Graph Enabled
-             * @default true
-             */
-            graph_enabled: boolean;
+            /** Graph Enabled */
+            graph_enabled?: boolean | null;
             /** Name */
             name: string;
             /** Provider */
             provider?: string | null;
-            /**
-             * Rag Index Enabled
-             * @default true
-             */
-            rag_index_enabled: boolean;
+            /** Rag Index Enabled */
+            rag_index_enabled?: boolean | null;
             /**
              * Type
              * @enum {string}

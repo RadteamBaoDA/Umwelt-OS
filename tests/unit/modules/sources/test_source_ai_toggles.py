@@ -14,9 +14,9 @@ from modules.sources import public as sources
 from modules.sources.schemas import SourceCreate, SourcePatch, SourceRead
 
 
-def test_create_defaults_on_and_accepts_off() -> None:
+def test_create_leaves_flags_unset_and_accepts_off() -> None:
     created = SourceCreate(type="rss", name="n")
-    assert created.graph_enabled is True and created.rag_index_enabled is True
+    assert created.graph_enabled is None and created.rag_index_enabled is None
     off = SourceCreate(type="rss", name="n", graph_enabled=False, rag_index_enabled=False)
     assert (off.graph_enabled, off.rag_index_enabled) == (False, False)
 
@@ -68,3 +68,58 @@ def test_builtin_enable_request_flags_default_to_unset() -> None:
     request = BuiltinEnableRequest()
     assert request.graph_enabled is None and request.rag_index_enabled is None
     assert BuiltinEnableRequest(graph_enabled=False).graph_enabled is False
+
+
+def _spec_id(kind: str) -> str:
+    from modules.connectors.provider_specs import FREE_PROVIDER_SPECS
+
+    return next(s.id for s in FREE_PROVIDER_SPECS if s.data_kind == kind)
+
+
+async def _created_flags(**kwargs: object) -> tuple[bool, bool]:
+    """Run ``create_source`` against a stub session and return the built row's flags."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from modules.connectors.public import PROVIDER_SOURCE_TYPES
+    from modules.sources import _tools
+
+    provider = kwargs.get("provider")
+    source_type = PROVIDER_SOURCE_TYPES.get(provider or "", "rss")  # type: ignore[arg-type]
+    payload = SourceCreate(type=source_type, name="n", **kwargs)  # type: ignore[arg-type]
+    session = MagicMock()
+    session.flush = AsyncMock()
+    session.refresh = AsyncMock()
+    with (
+        patch.object(_tools, "_admit_source_scope", AsyncMock()),
+        patch.object(_tools, "commit_with_replay", AsyncMock()),
+        patch.object(_tools, "make_source_change", MagicMock()),
+    ):
+        row = await _tools.create_source(
+            session,
+            payload,
+            scope=SimpleNamespace(workspace_id=uuid4()),  # type: ignore[arg-type]
+            multi_workspace_enabled=False,
+        )
+    return row.graph_enabled, row.rag_index_enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"provider": "open_meteo"}, (False, False)),
+        ({}, (True, True)),
+        ({"provider": _spec_id("news")}, (True, True)),
+        ({"provider": _spec_id("event")}, (False, True)),
+        (
+            {"provider": "open_meteo", "graph_enabled": True, "rag_index_enabled": True},
+            (True, True),
+        ),
+        ({"graph_enabled": False, "rag_index_enabled": False}, (False, False)),
+        ({"provider": "topic_watch"}, (True, True)),
+    ],
+)
+async def test_create_source_resolves_unset_flags_by_data_kind(
+    kwargs: dict[str, object], expected: tuple[bool, bool]
+) -> None:
+    assert await _created_flags(**kwargs) == expected

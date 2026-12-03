@@ -13,15 +13,20 @@ SourceStatus = Literal["active", "paused", "archived"]
 
 
 class SourceCreate(BaseModel):
-    """Validate a source type and keep registered provider identity immutable at creation."""
+    """Validate a source type and keep registered provider identity immutable at creation.
+
+    ``graph_enabled`` / ``rag_index_enabled`` left ``None`` take the provider data-kind default at
+    creation; an explicit bool always wins.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     type: SourceType
     name: str = Field(min_length=1, max_length=200)
     provider: str | None = Field(default=None, max_length=120)
-    graph_enabled: bool = True
-    rag_index_enabled: bool = True
+    # None = default for the provider's data kind, resolved in ``create_source``.
+    graph_enabled: bool | None = None
+    rag_index_enabled: bool | None = None
 
     @model_validator(mode="after")
     def validate_provider_type(self) -> "SourceCreate":
