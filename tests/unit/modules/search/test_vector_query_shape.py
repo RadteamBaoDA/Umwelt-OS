@@ -130,3 +130,33 @@ async def test_query_expression_is_the_index_expression_for_every_tier(dimension
     create = indexing.vector_index_statements(generation_id, dimensions)[1]
     assert f"(({indexed}) " in create
     assert indexing.vector_expression(tier, dimensions, "i.embedding") in session.queries[0]
+
+
+@pytest.mark.asyncio
+async def test_vector_query_requires_rag_enabled_source() -> None:
+    gen = SimpleNamespace(id=uuid4(), dimensions=3)
+    session = _Session()
+    await public._vector_ids(
+        session,
+        SearchRequest(query="q"),
+        gen,
+        [0.1, 0.2, 0.3],
+        workspace_id=uuid4(),  # type: ignore[arg-type]
+    )
+    sql = session.queries[0]
+    assert "s.rag_index_enabled = true" in sql
+
+
+@pytest.mark.asyncio
+async def test_vector_query_excludes_skip_embedding_sources_but_keeps_unset() -> None:
+    gen = SimpleNamespace(id=uuid4(), dimensions=3)
+    session = _Session()
+    await public._vector_ids(
+        session,
+        SearchRequest(query="q"),
+        gen,
+        [0.1, 0.2, 0.3],
+        workspace_id=uuid4(),  # type: ignore[arg-type]
+    )
+    sql = session.queries[0]
+    assert "coalesce((s.configuration ->> 'skip_embedding')::boolean, false) = false" in sql

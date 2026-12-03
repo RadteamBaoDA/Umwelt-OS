@@ -539,7 +539,11 @@ async def _vector_ids(
     *,
     workspace_id: UUID,
 ) -> list[UUID]:
-    """Retrieve bounded cosine candidates after destination and generation fences."""
+    """Retrieve bounded cosine candidates after destination and generation fences.
+
+    Sources with RAG indexing turned off or ``skip_embedding`` set are excluded here even though
+    their embeddings remain in the generation, so chat never retrieves them.
+    """
     dimensions = generation.dimensions
     if dimensions is None:
         return []
@@ -554,6 +558,11 @@ async def _vector_ids(
         "v.version_number = d.current_version",
         "d.extraction_status IN ('ready', 'succeeded')",
         "s.status = 'active'",
+        # Mirrors eligible_chunks in modules/search/indexing/_common.py: a source the owner turned
+        # RAG indexing off for (or flagged skip_embedding) must stop being retrieved even though its
+        # embeddings remain in the index generation. Missing key or JSON null counts as not skipped.
+        "s.rag_index_enabled = true",
+        "coalesce((s.configuration ->> 'skip_embedding')::boolean, false) = false",
         "g.workspace_id = CAST(:workspace_id AS uuid)",
         "d.workspace_id = CAST(:workspace_id AS uuid)",
     ]
