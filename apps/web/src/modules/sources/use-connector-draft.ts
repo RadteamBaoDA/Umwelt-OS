@@ -64,15 +64,14 @@ function useDraftFields(source: Source | null | undefined) {
   const initialProvider = initialProviderOf(source);
   const [provider, setProvider] = useState<Provider>(initialProvider);
   const [name, setName] = useState(source?.name ?? '');
-  // Stopgap: the create endpoint (modules/sources) still defaults omitted flags to on, so a new draft sends graph off
-  // explicitly, as before data-kind defaults; an existing source always keeps its stored switches.
-  const initialAiOptions: SourceAiOptions = {
-    graph_enabled: source?.graph_enabled ?? false,
-    rag_index_enabled: source?.rag_index_enabled ?? true,
-  };
-  const [aiOptions, setAiOptions] = useState<SourceAiOptions>(initialAiOptions);
-  /** Flags the server holds for this source: initial source values, then whatever the last create/update persisted. */
-  const storedAiOptionsRef = useRef<SourceAiOptions>(initialAiOptions);
+  // A new draft starts with no flags: only switches the owner touches are sent on create and the server applies the
+  // data-kind default to the rest. An existing source starts from its stored switches.
+  const initialAiOptions: Partial<SourceAiOptions> = source
+    ? { graph_enabled: source.graph_enabled, rag_index_enabled: source.rag_index_enabled }
+    : {};
+  const [aiOptions, setAiOptions] = useState<Partial<SourceAiOptions>>(initialAiOptions);
+  /** Flags the draft knows the server holds: initial source values, then whatever the last create/update persisted. */
+  const storedAiOptionsRef = useRef<Partial<SourceAiOptions>>(initialAiOptions);
   const [sourceId, setSourceId] = useState(source?.id ?? '');
   const [sourceGeneration, setSourceGeneration] = useState(source?.generation ?? 0);
   const [draftConfiguration, setConfiguration] = useState<ConnectorConfig>(() => defaultConfiguration(initialProvider));

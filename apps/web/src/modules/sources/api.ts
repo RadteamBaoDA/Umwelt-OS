@@ -570,7 +570,7 @@ export function createConnectorSource(
   csrfToken: string,
   signal?: AbortSignal,
   provider?: string,
-  options?: SourceAiOptions,
+  options?: Partial<SourceAiOptions>,
 ) {
   return apiRequest<Source>('/api/v1/sources', {
     method: 'POST',

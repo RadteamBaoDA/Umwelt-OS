@@ -11,21 +11,22 @@ import { BuiltinOptions } from '../builtin-options';
 import { ScopeHint } from '../provider-scope';
 import { SourceAiSwitches } from '../source-ai-switches';
 import { ExecutionBackend, ConnectorConfig, allowedIntervals, minIntervalMinutes, RealtimeMode } from '../api';
-import { intervals, isNativeEntry } from '../connector-editor-model';
+import { genericProviderIds, intervals, isNativeEntry } from '../connector-editor-model';
 import { ConnectStep, ChooseStep } from './connect-choose-steps';
 
 /**
- * Knowledge-graph and RAG switches for a custom connector draft. Both switches start from the draft's `aiOptions`
- * (new drafts: on, stored values for an existing source) and every change writes the whole pair back, so an unticked
- * switch stays false in the saved draft. Built-in editors do not render this; their flags come from the built-in wizard.
+ * Knowledge-graph and RAG switches for a custom connector draft. A new draft holds no flags until the owner touches a
+ * switch: a generic provider (rss/web/rest/mcp) shows both on, any other provider shows them indeterminate with the
+ * hint, and only touched switches are sent on create. An existing source shows its stored values. Built-in editors do
+ * not render this; their flags come from the built-in wizard.
  *
  * @param props.m Editor model; reads `aiOptions`, writes through `setAiOptions`, and follows the form lock.
  */
-function CustomAiSwitches({ m }: { m: ConnectorEditorModel }) {
+export function CustomAiSwitches({ m }: { m: ConnectorEditorModel }) {
   return (
     <SourceAiSwitches
       value={m.aiOptions}
-      defaults={m.aiOptions}
+      defaults={genericProviderIds.has(m.provider) ? { graph_enabled: true, rag_index_enabled: true } : undefined}
       disabled={m.locked}
       onChange={(patch) => m.setAiOptions({ ...m.aiOptions, ...patch })}
     />

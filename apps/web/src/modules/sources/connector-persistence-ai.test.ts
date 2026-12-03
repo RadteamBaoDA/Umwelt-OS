@@ -9,7 +9,7 @@ vi.mock('./api', async (original) => ({ ...(await original<typeof import('./api'
 import { ensureSource } from './connector-persistence';
 import type { EditorContext } from './connector-editor-context';
 
-type Flags = { graph_enabled: boolean; rag_index_enabled: boolean };
+type Flags = Partial<{ graph_enabled: boolean; rag_index_enabled: boolean }>;
 
 /** Builds the minimal editor context `ensureSource` reads; `sourceId` empty means a new draft. */
 function ctxFor(sourceId: string, aiOptions: Flags, stored: Flags) {
@@ -42,10 +42,16 @@ beforeEach(() => {
 });
 
 describe('ensureSource AI switches', () => {
-  it('passes an unticked RAG switch to the create call', async () => {
-    const { ctx } = ctxFor('', { graph_enabled: false, rag_index_enabled: false }, { graph_enabled: false, rag_index_enabled: true });
+  it('sends neither flag on create when the owner touched no switch', async () => {
+    const { ctx } = ctxFor('', {}, {});
     await ensureSource(ctx, token);
-    expect(api.createConnectorSource.mock.calls[0][5]).toEqual({ graph_enabled: false, rag_index_enabled: false });
+    expect(api.createConnectorSource.mock.calls[0][5]).toEqual({});
+  });
+
+  it('sends only the unticked RAG switch on create', async () => {
+    const { ctx } = ctxFor('', { rag_index_enabled: false }, {});
+    await ensureSource(ctx, token);
+    expect(api.createConnectorSource.mock.calls[0][5]).toEqual({ rag_index_enabled: false });
   });
 
   it('updates an existing source only with the flags that changed', async () => {
