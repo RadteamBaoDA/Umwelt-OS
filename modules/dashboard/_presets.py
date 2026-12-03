@@ -350,7 +350,7 @@ async def _resolve_preset(
     states are read in batches of 32 via ``_source_states``, and the mapping comes from
     ``gadgets.build_auto_preset``. Ids with no readable state, non-active sources and located-only sources are unplaced,
     sorted by ``str`` so the fingerprint does not depend on input order. Raises ``ValueError`` for
-    mixed or missing inputs and for more than 16 gadgets; ``KeyError`` for an unknown static id.
+    mixed or missing inputs and for more than ``gadgets.MAX_AUTO_SLOTS`` gadgets; ``KeyError`` for an unknown static id.
     """
     if preset_id != gadgets.AUTO_PRESET_ID:
         if payload.auto_source_ids:

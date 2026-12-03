@@ -878,8 +878,9 @@ def propose_slot_sources(
 
 # Preset id for the auto-built "Quick add" layout. It is generated per request and never listed in PRESETS.
 AUTO_PRESET_ID = "auto"
-# Hard ceiling on gadgets one auto preset may create (matches the preview slot_sources bound).
-MAX_AUTO_SLOTS = 16
+# Hard ceiling on gadgets one auto preset may create. Keeps headroom over the keyless built-in catalogue
+# (16 slots when every source is picked) while staying well under the 100-instance dashboard cap.
+MAX_AUTO_SLOTS = 32
 # Upper bound on sources bound to one multi-source gadget when the renderer sets no max_sources.
 _AUTO_MULTI_CHUNK = 32
 
@@ -1023,7 +1024,8 @@ def build_auto_preset(
         slot_sources.update(bindings)
     if len(slots) > MAX_AUTO_SLOTS:
         raise GadgetConfigError(
-            "auto preset would create more than 16 gadgets", code="too_many_auto_slots"
+            f"auto preset would create more than {MAX_AUTO_SLOTS} gadgets",
+            code="too_many_auto_slots",
         )
     preset = DashboardPreset(AUTO_PRESET_ID, "Quick add", "purpose", tuple(slots))
     return AutoPresetPlan(

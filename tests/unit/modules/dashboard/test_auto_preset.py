@@ -10,7 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from modules.dashboard import _presets, gadgets
-from modules.dashboard.gadgets import AUTO_PRESET_ID, AutoSource, build_auto_preset
+from modules.dashboard.gadgets import AUTO_PRESET_ID, MAX_AUTO_SLOTS, AutoSource, build_auto_preset
 from modules.dashboard.schemas import PresetPreviewRequest
 
 SHAPES_BY_PROVIDER: Mapping[str, frozenset[str]] = {
@@ -95,10 +95,10 @@ def test_deterministic_regardless_of_input_order() -> None:
     assert build_auto_preset(list(reversed(sources))) == expected
 
 
-def test_more_than_16_slots_raises() -> None:
-    """Seventeen per-source gadgets exceed the 16-gadget ceiling and are rejected."""
-    sources = [_source(index + 1, "fx", f"FX {index}") for index in range(17)]
-    with pytest.raises(ValueError, match="more than 16 gadgets"):
+def test_more_than_max_slots_raises() -> None:
+    """One more per-source gadget than MAX_AUTO_SLOTS exceeds the ceiling and is rejected."""
+    sources = [_source(index + 1, "fx", f"FX {index}") for index in range(MAX_AUTO_SLOTS + 1)]
+    with pytest.raises(ValueError, match=f"more than {MAX_AUTO_SLOTS} gadgets"):
         build_auto_preset(sources)
 
 
@@ -186,9 +186,9 @@ async def test_auto_preview_fingerprint_stable_and_lists_unplaced(
     assert UUID(int=3) in first.unplaced_source_ids
 
 
-async def test_auto_preview_rejects_more_than_16_slots(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Seventeen measurement sources would create seventeen gadgets, so resolution raises ValueError."""
-    rows = [_row(index + 1, "fx", "rate", f"FX {index}") for index in range(17)]
+async def test_auto_preview_rejects_more_than_max_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """MAX_AUTO_SLOTS + 1 measurement sources would exceed the gadget ceiling, so resolution raises ValueError."""
+    rows = [_row(index + 1, "fx", "rate", f"FX {index}") for index in range(MAX_AUTO_SLOTS + 1)]
     monkeypatch.setattr(_presets, "_source_states", _fake_source_states(rows))
     payload = PresetPreviewRequest(auto_source_ids=[row.id for row in rows])
     with pytest.raises(ValueError):
@@ -218,8 +218,8 @@ async def test_resolve_auto_leaves_non_active_unplaced(monkeypatch: pytest.Monke
 
 
 def test_too_many_slots_has_stable_code() -> None:
-    """The 16-gadget ceiling raises a ValueError carrying code too_many_auto_slots."""
-    sources = [_source(index + 1, "fx", f"FX {index}") for index in range(17)]
+    """The gadget ceiling raises a ValueError carrying code too_many_auto_slots."""
+    sources = [_source(index + 1, "fx", f"FX {index}") for index in range(MAX_AUTO_SLOTS + 1)]
     with pytest.raises(ValueError) as info:
         build_auto_preset(sources)
     assert getattr(info.value, "code", None) == "too_many_auto_slots"
