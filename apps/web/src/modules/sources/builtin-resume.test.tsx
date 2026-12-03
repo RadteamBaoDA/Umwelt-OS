@@ -24,6 +24,8 @@ const row = (over: Partial<BuiltinSource>): BuiltinSource => ({
   source_id: 'src-1',
   enabled: false,
   data_shapes: ['measurement'],
+  default_graph_enabled: false,
+  default_rag_index_enabled: false,
   ...over,
 });
 const onChanged = vi.fn();

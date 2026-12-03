@@ -18,6 +18,8 @@ const rss: BuiltinSource = {
   source_id: null,
   enabled: false,
   data_shapes: ['news'],
+  default_graph_enabled: true,
+  default_rag_index_enabled: true,
   applicable_options: [
     'name',
     'schedule_interval_minutes',

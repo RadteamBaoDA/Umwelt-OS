@@ -18,6 +18,8 @@ const base: BuiltinSource = {
   source_id: null,
   enabled: false,
   data_shapes: ['measurement'],
+  default_graph_enabled: false,
+  default_rag_index_enabled: false,
   applicable_options: ['name', 'schedule_interval_minutes', 'vn_symbols'],
 };
 const view = (builtin: BuiltinSource, values = {}) => {

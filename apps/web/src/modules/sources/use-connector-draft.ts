@@ -64,8 +64,9 @@ function useDraftFields(source: Source | null | undefined) {
   const [provider, setProvider] = useState<Provider>(initialProvider);
   const [name, setName] = useState(source?.name ?? '');
   const [aiOptions] = useState<SourceAiOptions>({
-    graph_enabled: source?.graph_enabled ?? false,
-    // New drafts index for RAG by default; an existing source always keeps its stored switch.
+    // Custom connectors are not in the built-in catalog, so new drafts start with both switches on; an existing source
+    // always keeps its stored switches.
+    graph_enabled: source?.graph_enabled ?? true,
     rag_index_enabled: source?.rag_index_enabled ?? true,
   });
   const [sourceId, setSourceId] = useState(source?.id ?? '');

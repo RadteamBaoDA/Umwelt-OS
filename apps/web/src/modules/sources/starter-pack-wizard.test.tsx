@@ -40,6 +40,8 @@ const row = (id: string, over: Partial<BuiltinSource> = {}): BuiltinSource => ({
   source_id: null,
   enabled: false,
   data_shapes: ['news'],
+  default_graph_enabled: true,
+  default_rag_index_enabled: true,
   ...over,
 });
 const wrap = (
@@ -274,7 +276,9 @@ describe('StarterPackWizard', () => {
     await waitFor(() => expect(within(screen.getByTestId('starter-row-hn_top')).getByText('Already added')).toBeTruthy());
     const call = api.enableBuiltinSource.mock.calls.find((args) => args[0] === 'vn_stock')!;
     expect(call[1]).toBe('personal');
-    expect(call[4]).toMatchObject({ vn_symbols: ['FPT', 'VCB'], name: 'My stocks', rag_index_enabled: true, graph_enabled: false });
+    expect(call[4]).toMatchObject({ vn_symbols: ['FPT', 'VCB'], name: 'My stocks' });
+    expect(call[4]).not.toHaveProperty('graph_enabled');
+    expect(call[4]).not.toHaveProperty('rag_index_enabled');
   });
 
   it('sends editable job keywords with the default Ho Chi Minh city and blocks more than five', async () => {

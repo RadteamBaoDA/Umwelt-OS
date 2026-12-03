@@ -1100,6 +1100,10 @@ export type BuiltinSource = {
   applicable_options?: string[];
   sections?: { slug: string; label_en: string; label_vi: string }[] | null;
   default_section?: string | null;
+  /** Data-kind default for the knowledge-graph switch on a new source; mirrors the server's `default_graph_enabled`. */
+  default_graph_enabled: boolean;
+  /** Data-kind default for the RAG-index switch on a new source; mirrors the server's `default_rag_index_enabled`. */
+  default_rag_index_enabled: boolean;
 };
 
 /** Lists every built-in data source with its on/off state. */
@@ -1107,13 +1111,13 @@ export function listBuiltinSources(signal?: AbortSignal) {
   return apiRequest<BuiltinSource[]>('/api/v1/connectors/builtins', { signal });
 }
 
-/** Turns a built-in on; the server creates the source, records the terms acknowledgement (and operator review where required) and activates it. Optional `name`, interval and news filters (`max_items`, keywords, `max_age_days`) are saved with the source; omitted fields keep the saved value. */
+/** Turns a built-in on; the server creates the source, records the terms acknowledgement (and operator review where required) and activates it. Optional `name`, interval and news filters (`max_items`, keywords, `max_age_days`) are saved with the source; omitted fields keep the saved value. An AI switch left out of `options` is not sent, so a new source gets the server's data-kind default for it. */
 export function enableBuiltinSource(
   provider: string,
   declaredUse: DeclaredUse,
   csrfToken: string,
   signal?: AbortSignal,
-  options?: SourceAiOptions & {
+  options?: Partial<SourceAiOptions> & {
     realtime_mode?: RealtimeMode;
     name?: string;
     schedule_interval_minutes?: 15 | 30 | 60 | 360 | 1440;

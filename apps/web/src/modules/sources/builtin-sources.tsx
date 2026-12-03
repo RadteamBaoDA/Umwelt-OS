@@ -430,15 +430,21 @@ function useBuiltinWizardState() {
   const [use, setUse] = useState<DeclaredUse>('personal');
   const [realtimeModeOverride, setRealtimeModeOverride] = useState<RealtimeMode | null>(null);
   const [optionValues, setOptionValues] = useState<BuiltinOptionValues>({});
-  const [aiOptions, setAiOptions] = useState<SourceAiOptions>({ graph_enabled: false, rag_index_enabled: true });
+  // No row is picked yet; `pick` replaces these with the row's data-kind defaults before any enable call.
+  const [aiOptions, setAiOptions] = useState<SourceAiOptions>({ graph_enabled: false, rag_index_enabled: false });
   const [error, setError] = useState<string | null>(null);
   const [createdId, setCreatedId] = useState('');
-  /** Selects a built-in row and resets use, realtime override, options (default section) and error. */
+  /**
+   * Selects a built-in row and resets use, realtime override, options (default section), AI switches and error. The AI
+   * switches start at the row's data-kind defaults (`default_graph_enabled`, `default_rag_index_enabled`), so the enable
+   * call sends the same values the server would apply when a flag is omitted.
+   */
   const pick = (row: BuiltinSource) => {
     setSelected(row);
     setUse('personal');
     setRealtimeModeOverride(null);
     setOptionValues({ feed_sections: row.default_section ? [row.default_section] : undefined });
+    setAiOptions({ graph_enabled: row.default_graph_enabled, rag_index_enabled: row.default_rag_index_enabled });
     setError(null);
   };
   return {

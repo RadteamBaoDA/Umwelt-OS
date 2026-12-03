@@ -90,8 +90,9 @@ interface CreateContext {
 
 /**
  * Creates one starter item and returns the id of the source it ends with (null when a built-in's enable answer carries none).
- * Built-ins use the idempotent enable route; the options are merged in this order, later keys winning: graph off and RAG on,
- * the shared settings the row lists in `applicable_options`, the item's own options with its edited text, then the custom
+ * Built-ins use the idempotent enable route; the options are merged in this order, later keys winning: the shared settings
+ * the row lists in `applicable_options` (graph and RAG only when the owner touched them, so the server's data-kind default
+ * applies otherwise), the item's own options with its edited text, then the custom
  * name (only when the built-in accepts one). Scoped items go through `createScopedSource`: the shared configuration is the
  * base, a shared interval replaces the pack's default interval, and the item's own configuration wins over the rest.
  * Graph and RAG never reach scoped items. Throws whatever the API
@@ -106,8 +107,6 @@ async function createStarterItem(
     const options = builtinOptionsFor(item, text);
     const sendName = name && name !== row?.label && (row?.applicable_options?.includes('name') ?? true);
     const created = await enableBuiltinSource(item.provider, 'personal', csrfToken, undefined, {
-      graph_enabled: false,
-      rag_index_enabled: true,
       ...(row ? sharedBuiltinOptions(shared, row) : {}),
       ...options,
       ...(sendName ? { name } : {}),
