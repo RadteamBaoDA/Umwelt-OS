@@ -10,6 +10,7 @@ Covers:
 """
 
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -724,3 +725,36 @@ def test_grounded_context_says_evidence_is_a_sample_not_a_total() -> None:
         "query_collected_data aggregation, and for highest/lowest/most/top-N questions use "
         "query_collected_data rank_by over the full data before answering." in text
     )
+
+
+async def _rag_flag_for(request: Any) -> bool:
+    """Run ``_collect_search_refs`` with a stubbed search and return the ``rag_indexed_only`` it passed."""
+    from types import SimpleNamespace
+
+    from modules.chat import retrieval
+
+    search = AsyncMock(return_value=SimpleNamespace(warnings=[], items=[]))
+    with patch.object(retrieval.search_public, "search", search):
+        await retrieval._collect_search_refs(
+            MagicMock(), MagicMock(), MagicMock(), request, {}, retrieval._RefCollector(), []
+        )
+    return bool(search.call_args.kwargs["rag_indexed_only"])
+
+
+async def test_unscoped_turn_keeps_rag_indexed_only() -> None:
+    from modules.chat.schemas import AnswerContextRequest
+
+    assert await _rag_flag_for(AnswerContextRequest(query="q")) is True
+
+
+async def test_explicit_source_scope_bypasses_rag_indexed_only() -> None:
+    from modules.chat.schemas import AnswerContextRequest
+
+    request = AnswerContextRequest(query="q", source_scope=[uuid4()], source_scope_enforced=True)
+    assert await _rag_flag_for(request) is False
+
+
+async def test_anchored_turn_without_scope_keeps_rag_indexed_only() -> None:
+    from modules.chat.schemas import AnswerContextRequest
+
+    assert await _rag_flag_for(AnswerContextRequest(query="q", anchored=True)) is True

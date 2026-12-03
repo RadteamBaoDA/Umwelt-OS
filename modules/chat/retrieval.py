@@ -463,7 +463,9 @@ async def _collect_search_refs(
     Appends hits scoring at least ``MIN_RELATIVE_SEARCH_SCORE`` of the best hit, in rank order, records
     scores, and extends ``warnings``. ``TypeError`` is re-raised; any other error is logged and
     reported as a warning. The worker commits before ``build_context`` so no locks are held.
-    Search runs with ``rag_indexed_only=True`` so keyword hits skip RAG-off sources like the vector leg.
+    Search runs with ``rag_indexed_only=True`` so unscoped keyword hits skip RAG-off sources like the
+    vector leg; a turn with a non-empty ``source_scope`` (``@`` picker, gadget, scheduled-task thread)
+    runs with ``False`` so the owner's explicit choice still yields keyword evidence and citations.
 
     Fail closed: when the scope is enforced (gadget or scheduled-task-thread turn) and empty, search is skipped, because the search
     contract treats an empty ``source_ids`` as "no filter" and would read the whole workspace.
@@ -478,13 +480,15 @@ async def _collect_search_refs(
             limit=min(request.limit, MAX_RETRIEVAL_LIMIT),
         )
         # worker.py commits right before build_context, so the session holds no locks here.
+        # An explicit owner scope is a per-turn choice and outranks a source's default RAG opt-out;
+        # unscoped workspace-wide retrieval still honours it.
         search_res = await search_public.search(
             session,
             redis,
             settings,
             search_req,
             release_during_embed=True,
-            rag_indexed_only=True,
+            rag_indexed_only=not request.source_scope,
             **scope_kw,
         )
         warnings.extend(search_res.warnings)
