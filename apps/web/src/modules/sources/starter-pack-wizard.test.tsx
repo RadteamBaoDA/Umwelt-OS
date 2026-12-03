@@ -163,6 +163,35 @@ describe('StarterPackWizard', () => {
     expect(api.getConnectorConfiguration).toHaveBeenCalledWith('s9', expect.anything());
   });
 
+  it('keeps Next disabled while the configuration query is pending and unselects a renamed added source once it resolves', async () => {
+    api.listSources.mockResolvedValue({
+      items: [{ id: 's9', provider: 'arxiv', name: 'My papers', status: 'active' }],
+      next_cursor: null,
+    });
+    let resolveConfig: (value: unknown) => void = () => undefined;
+    api.getConnectorConfiguration.mockReturnValue(new Promise((resolve) => (resolveConfig = resolve)));
+    wrap();
+    const box = await screen.findByRole('checkbox', { name: 'Add arXiv papers' });
+    await waitFor(() => expect(api.getConnectorConfiguration).toHaveBeenCalled());
+    expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true);
+    resolveConfig({ configuration: { arxiv_category: 'CS.ai' } });
+    await waitFor(() => expect(box.getAttribute('aria-checked')).toBe('false'));
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(false));
+  });
+
+  it('matches a renamed weather source whose stored coordinates are strings or rounded floats', async () => {
+    api.listSources.mockResolvedValue({
+      items: [{ id: 's7', provider: 'open_meteo', name: 'Home weather', status: 'active' }],
+      next_cursor: null,
+    });
+    api.getConnectorConfiguration.mockResolvedValue({
+      configuration: { weather_latitude: '10.82310001', weather_longitude: 106.6297, weather_timezone: 'Asia/Ho_Chi_Minh' },
+    });
+    wrap();
+    const box = await screen.findByRole('checkbox', { name: 'Add Weather (Ho Chi Minh City)' });
+    await waitFor(() => expect(box.getAttribute('aria-checked')).toBe('false'));
+  });
+
   it('does not treat the same provider with a different config as added', async () => {
     api.listSources.mockResolvedValue({
       items: [{ id: 's9', provider: 'arxiv', name: 'arXiv', status: 'active' }],

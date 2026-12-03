@@ -624,10 +624,14 @@ type SourceConfigs = Map<string, Record<string, unknown>>;
  * absent from the result and the matcher falls back to the name.
  *
  * @param sources The owner's sources (empty until loaded).
+ * A query that is still pending blocks Next (`pending` is true) because until it settles a renamed copy would look not-added.
+ * A failed query counts as settled, so it cannot hold Next disabled.
+ *
+ * @param sources The owner's sources (empty until loaded).
  * @param providers Providers of the scoped rows currently shown.
- * @returns Loaded configurations keyed by source id.
+ * @returns Loaded configurations keyed by source id, and whether any configuration request is still pending.
  */
-function useScopedConfigs(sources: Source[], providers: Set<string>): SourceConfigs {
+function useScopedConfigs(sources: Source[], providers: Set<string>): { configs: SourceConfigs; pending: boolean } {
   const candidates = sources.filter((source) => source.status !== 'archived' && source.provider != null && providers.has(source.provider));
   const results = useQueries({
     queries: candidates.map((source) => ({
@@ -641,7 +645,7 @@ function useScopedConfigs(sources: Source[], providers: Set<string>): SourceConf
     const config = result.data?.configuration;
     if (config) configs.set(candidates[i].id, config as Record<string, unknown>);
   });
-  return configs;
+  return { configs, pending: results.some((result) => result.isPending) };
 }
 
 /** Providers of the scoped rows among `items`. */
@@ -721,8 +725,29 @@ const IDENTITY_KEYS = [
   'news_locale',
 ] as const;
 
-/** Compares two identity values: queries exactly after trimming, other strings trimmed and case-insensitive, the rest strictly. */
+/** Coordinates a server may round or return as strings differ by far less than this (about 11 m of latitude). */
+const COORDINATE_TOLERANCE = 1e-4;
+
+/** A number, or a non-blank string that parses to one, as a finite number; otherwise null. */
+function finiteNumber(value: unknown): number | null {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * Compares two identity values. Numeric pairs (including numeric strings, as stored after a server round-trip) match within
+ * `COORDINATE_TOLERANCE`; other strings compare exactly for `news_query` after trimming and case-insensitively otherwise; the
+ * rest compare strictly.
+ *
+ * @param key Configuration key being compared; decides the string rule.
+ * @param a Value of the row's default configuration.
+ * @param b Value stored on the owner's source.
+ * @returns True when the two values identify the same thing.
+ */
 function identityEqual(key: string, a: unknown, b: unknown): boolean {
+  const numericA = finiteNumber(a);
+  const numericB = finiteNumber(b);
+  if (numericA !== null && numericB !== null) return Math.abs(numericA - numericB) < COORDINATE_TOLERANCE;
   if (typeof a !== 'string' || typeof b !== 'string') return a === b;
   return key === 'news_query' ? a.trim() === b.trim() : a.trim().toLowerCase() === b.trim().toLowerCase();
 }
@@ -934,7 +959,7 @@ export function StarterPackWizard({
   const { mode, shared, setShared, shownPacks, templateOptions, chooseMode } = useTemplateChoice(packs, builtinById);
   const shownItems = shownPacks.flatMap((pack) => pack.items);
   const sources = existing.data?.items ?? [];
-  const configs = useScopedConfigs(sources, scopedProviders(shownItems));
+  const { configs, pending: configsPending } = useScopedConfigs(sources, scopedProviders(shownItems));
   const isAdded = (item: PackItem) => isItemAdded(item, builtinById, sources, defaultName(item), configs);
   const sharedFor = (item: PackItem) => sharedForRow(mode, shared, item);
   const { statuses, runItems, running, sourceIds, begin, retry } = useStarterRun(
@@ -946,6 +971,7 @@ export function StarterPackWizard({
   // Next is allowed with nothing new picked when active existing rows can still feed the gadget step.
   const ready =
     loaded &&
+    !configsPending &&
     (picked.length > 0 || activeIds.length > 0) &&
     picked.every((item) => nameOf(item).trim().length > 0 && editTextValid(item, textOf(item)));
 
