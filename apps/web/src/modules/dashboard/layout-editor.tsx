@@ -180,6 +180,18 @@ function useAddGadgetFlow({
   return { addDialogOpen, openAddDialog, setOpenUnlessAdding, addError, addDefinition };
 }
 
+/**
+ * Whether the Presets button is disabled: applying a preset replaces the layout, so it is blocked while a save runs or
+ * while edits are unsaved (they would be dropped without a prompt).
+ *
+ * @param isSaving True while a save is in flight.
+ * @param isDirty True when the draft layout differs from the saved one.
+ * @returns True when the button must be disabled.
+ */
+function presetsLocked(isSaving: boolean, isDirty: boolean): boolean {
+  return isSaving || isDirty;
+}
+
 /** Top edit toolbar (DashboardEdit artboard): title + edit state left, explicit Cancel / Save right. */
 function EditToolbar(props: LayoutEditorProps & { onOpenAdd: () => void }) {
   const t = useTranslations('dashboard');
@@ -244,7 +256,7 @@ function EditToolbar(props: LayoutEditorProps & { onOpenAdd: () => void }) {
           {t('addGroup.label')}
         </Button>
       )}
-      <Button type="button" variant="outline" disabled={isSaving} onClick={props.onOpenPresetPicker}>
+      <Button type="button" variant="outline" disabled={presetsLocked(isSaving, isDirty)} onClick={props.onOpenPresetPicker}>
         <LayoutTemplate className="size-4" aria-hidden="true" />
         {t('presets.label')}
       </Button>

@@ -56,6 +56,18 @@ describe('HeaderMoreMenu', () => {
     expect(onBulkAdd).toHaveBeenCalledTimes(1);
   });
 
+  it('disables Bulk add while layout edits are unsaved', async () => {
+    const onBulkAdd = vi.fn();
+    render(
+      <NextIntlClientProvider locale="en-US" messages={{ dashboard: getCatalog('en-us', 'dashboard') }}>
+        <HeaderMoreMenu isOwner onOpenManagement={vi.fn()} onBulkAdd={onBulkAdd} bulkAddLocked />
+      </NextIntlClientProvider>,
+    );
+    await userEvent.click(screen.getByRole('button', { name: 'More dashboard actions' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Bulk add' }));
+    expect(onBulkAdd).not.toHaveBeenCalled();
+  });
+
   it('omits Bulk add for non-owners or without a handler', async () => {
     renderMenu(false, vi.fn(), vi.fn());
     await userEvent.click(screen.getByRole('button', { name: 'More dashboard actions' }));

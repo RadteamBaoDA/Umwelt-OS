@@ -379,3 +379,35 @@ async def test_append_group_name_uses_payload_name_then_preset_label(
     )
     groups = [obj for obj in session.added if isinstance(obj, DashboardGroup)]
     assert [group.name for group in groups] == [expected]
+
+
+def test_selecting_every_keyless_builtin_stays_within_the_auto_slot_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Headroom guard: the starter wizard's "select all" must not exceed ``MAX_AUTO_SLOTS``.
+
+    Uses the real connector catalog (not the fixture shape map) so a new built-in or a new series/
+    measurement shape that pushes the count past the cap fails here, not as a 422 for the owner.
+    """
+    from modules.connectors.public import (
+        BUILTIN_PROVIDERS,
+        PROVIDER_SOURCE_TYPES,
+        source_data_shapes,
+    )
+
+    monkeypatch.setattr(gadgets, "source_data_shapes", source_data_shapes)
+    sources = [
+        _source(index, provider, provider, PROVIDER_SOURCE_TYPES[provider])
+        for index, provider in enumerate(sorted(BUILTIN_PROVIDERS), start=1)
+    ]
+    try:
+        plan = build_auto_preset(sources)
+    except gadgets.GadgetConfigError as error:
+        pytest.fail(
+            f"{len(sources)} built-ins exceed MAX_AUTO_SLOTS={gadgets.MAX_AUTO_SLOTS}: {error}"
+        )
+    slot_count = len(plan.preset.slots)
+    assert slot_count <= gadgets.MAX_AUTO_SLOTS, (
+        f"{slot_count} auto slots for {len(sources)} keyless built-ins; "
+        f"cap is {gadgets.MAX_AUTO_SLOTS}"
+    )
