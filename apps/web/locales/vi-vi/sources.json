@@ -209,6 +209,7 @@
   "starter.sharedMaxAge": "Tuổi tối đa (ngày)",
   "starter.sharedGraph": "Đồ thị tri thức",
   "starter.sharedRag": "Chỉ mục tìm kiếm (RAG)",
+  "sharedSettings.aiDefaultHint": "Công tắc chưa chỉnh sẽ dùng mặc định theo từng loại nguồn.",
   "starter.sharedPartial": "Cài đặt chung chỉ áp dụng một phần cho nguồn này.",
   "starter.nameArxiv": "Bài báo arXiv",
   "starter.nameGithubReleases": "Bản phát hành GitHub",

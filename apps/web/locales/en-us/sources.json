@@ -209,6 +209,7 @@
   "starter.sharedMaxAge": "Max age (days)",
   "starter.sharedGraph": "Knowledge graph",
   "starter.sharedRag": "Search index (RAG)",
+  "sharedSettings.aiDefaultHint": "Untouched switches use the default for each source type.",
   "starter.sharedPartial": "Shared settings partly apply to this source.",
   "starter.nameArxiv": "arXiv papers",
   "starter.nameGithubReleases": "GitHub releases",

@@ -14,6 +14,17 @@ function renderFields(onChange: (next: SharedSettings) => void) {
   );
 }
 
+describe('SharedSettingsFields AI switches', () => {
+  afterEach(() => cleanup());
+
+  it('renders both AI switches as mixed with the hint while untouched', () => {
+    renderFields(vi.fn());
+    expect(screen.getByRole('checkbox', { name: 'Knowledge graph' }).getAttribute('aria-checked')).toBe('mixed');
+    expect(screen.getByRole('checkbox', { name: 'Search index (RAG)' }).getAttribute('aria-checked')).toBe('mixed');
+    expect(screen.getByText('Untouched switches use the default for each source type.')).toBeTruthy();
+  });
+});
+
 describe('SharedSettingsFields numeric inputs', () => {
   afterEach(() => cleanup());
 

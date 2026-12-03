@@ -91,19 +91,15 @@ describe('BuiltinWizard', () => {
     expect(screen.queryByLabelText(/Index for Q&A/)).toBeNull();
     expect(screen.getByLabelText('Data tracking mode')).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: 'Next' }));
-    await waitFor(() =>
-      expect(api.enableBuiltinSource).toHaveBeenCalledWith('world_bank', 'personal', 'c', undefined, {
-        graph_enabled: false,
-        rag_index_enabled: false,
-      }),
-    );
+    // Untouched switches are not sent: the server applies the data-kind default for a new source.
+    await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledWith('world_bank', 'personal', 'c', undefined, {}));
     expect(await screen.findByText(/Test fetch succeeded/)).toBeTruthy();
     await userEvent.click(screen.getByRole('button', { name: 'Done' }));
     expect(onClose).toHaveBeenCalled();
     expect(api.archiveSource).not.toHaveBeenCalled();
   });
 
-  it('sends the row default AI flags when the owner keeps the built-in defaults', async () => {
+  it('sends no AI flags when the owner keeps the row defaults untouched', async () => {
     api.listBuiltinSources.mockResolvedValue([
       row({ id: 'hn_top', label: 'Hacker News', default_graph_enabled: true, default_rag_index_enabled: true }),
     ]);
@@ -117,16 +113,39 @@ describe('BuiltinWizard', () => {
     });
     wrap();
     await pickAndContinue('Hacker News');
+    expect(screen.getByRole('checkbox', { name: 'Knowledge graph' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('checkbox', { name: 'Search index (RAG)' }).getAttribute('aria-checked')).toBe('true');
+    await userEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(api.enableBuiltinSource).toHaveBeenCalledWith('hn_top', 'personal', 'c', undefined, {}));
+  });
+
+  it('sends only the flag the owner changed when the row default is kept for the other', async () => {
+    api.listBuiltinSources.mockResolvedValue([
+      row({ id: 'hn_top', label: 'Hacker News', default_graph_enabled: true, default_rag_index_enabled: true }),
+    ]);
+    api.enableBuiltinSource.mockResolvedValue(row({ id: 'hn_top', enabled: true, source_id: 's' }));
+    actions.collectAndWait.mockResolvedValue({
+      request_id: 'r',
+      source_id: 's',
+      status: 'succeeded',
+      ingestion_run_id: 'run-1',
+      error_code: null,
+    });
+    wrap();
+    await pickAndContinue('Hacker News');
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Knowledge graph' }));
     await userEvent.click(screen.getByRole('button', { name: 'Next' }));
     await waitFor(() =>
-      expect(api.enableBuiltinSource).toHaveBeenCalledWith(
-        'hn_top',
-        'personal',
-        'c',
-        undefined,
-        expect.objectContaining({ graph_enabled: true, rag_index_enabled: true }),
-      ),
+      expect(api.enableBuiltinSource).toHaveBeenCalledWith('hn_top', 'personal', 'c', undefined, { graph_enabled: false }),
     );
+  });
+
+  it('renders both AI switches unchecked when the row defaults are false', async () => {
+    api.listBuiltinSources.mockResolvedValue([row({})]);
+    wrap();
+    await pickAndContinue('World Bank GDP');
+    expect(screen.getByRole('checkbox', { name: 'Knowledge graph' }).getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByRole('checkbox', { name: 'Search index (RAG)' }).getAttribute('aria-checked')).toBe('false');
   });
 
   it('shows the error code on a failed fetch and archives the new source when discarded', async () => {

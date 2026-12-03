@@ -56,14 +56,15 @@ export function authMethodOf(value: string | null | undefined): DraftAuthMethod 
 }
 
 /**
- * Editable draft fields of one connector: provider, name, scope configuration, authentication, write-only secret, revision,
- * execution backend, and the dirty/validation flags that track whether the draft still matches what was validated.
+ * Editable draft fields of one connector: provider, name, knowledge-graph and RAG switches (`aiOptions` with its setter), scope
+ * configuration, authentication, write-only secret, revision, execution backend, and the dirty/validation flags that track
+ * whether the draft still matches what was validated.
  */
 function useDraftFields(source: Source | null | undefined) {
   const initialProvider = initialProviderOf(source);
   const [provider, setProvider] = useState<Provider>(initialProvider);
   const [name, setName] = useState(source?.name ?? '');
-  const [aiOptions] = useState<SourceAiOptions>({
+  const [aiOptions, setAiOptions] = useState<SourceAiOptions>({
     // Custom connectors are not in the built-in catalog, so new drafts start with both switches on; an existing source
     // always keeps its stored switches.
     graph_enabled: source?.graph_enabled ?? true,
@@ -95,6 +96,7 @@ function useDraftFields(source: Source | null | undefined) {
     name,
     setName,
     aiOptions,
+    setAiOptions,
     sourceId,
     setSourceId,
     sourceGeneration,

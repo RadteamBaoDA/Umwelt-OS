@@ -31,6 +31,7 @@ import type { SourceAiOptions } from './api';
 import { useBuiltinTest, type TestState } from './use-builtin-test';
 import { BareButton } from '@/components/bare-button';
 import { AttributionBadge } from './attribution-badges';
+import { SourceAiSwitches } from './source-ai-switches';
 
 const CATEGORY_ORDER: BuiltinCategory[] = ['news', 'economy', 'hazards', 'space', 'security', 'tech', 'media'];
 const CATEGORY_KEY = {
@@ -167,6 +168,8 @@ export function BuiltinTermsFields({
   onUseChange,
   realtimeMode,
   onRealtimeModeChange,
+  aiOptions,
+  onAiOptionsChange,
   error,
 }: {
   builtin: BuiltinSource;
@@ -174,8 +177,9 @@ export function BuiltinTermsFields({
   onUseChange: (use: DeclaredUse) => void;
   realtimeMode?: RealtimeMode;
   onRealtimeModeChange?: (mode: RealtimeMode) => void;
-  aiOptions?: SourceAiOptions;
-  onAiOptionsChange?: (options: SourceAiOptions) => void;
+  /** Touched AI switches only; the switches render solely when both this and `onAiOptionsChange` are given. */
+  aiOptions?: Partial<SourceAiOptions>;
+  onAiOptionsChange?: (options: Partial<SourceAiOptions>) => void;
   error?: string | null;
 }) {
   const t = useTranslations('sources');
@@ -234,6 +238,14 @@ export function BuiltinTermsFields({
         </Select>
         <small className="text-muted-foreground">{t('tracking.modeHelp')}</small>
       </div>
+      {/* Only for a row with no source yet: stored flags of an existing source are not in the catalog row, so none are shown. */}
+      {aiOptions && onAiOptionsChange && builtin.source_id === null && (
+        <SourceAiSwitches
+          value={aiOptions}
+          defaults={{ graph_enabled: builtin.default_graph_enabled, rag_index_enabled: builtin.default_rag_index_enabled }}
+          onChange={(patch) => onAiOptionsChange({ ...aiOptions, ...patch })}
+        />
+      )}
       {error && (
         <p className="text-destructive" role="alert">
           {error}
@@ -431,20 +443,20 @@ function useBuiltinWizardState() {
   const [realtimeModeOverride, setRealtimeModeOverride] = useState<RealtimeMode | null>(null);
   const [optionValues, setOptionValues] = useState<BuiltinOptionValues>({});
   // No row is picked yet; `pick` replaces these with the row's data-kind defaults before any enable call.
-  const [aiOptions, setAiOptions] = useState<SourceAiOptions>({ graph_enabled: false, rag_index_enabled: false });
+  // Only switches the owner touched are held here; an absent flag is not sent, so the server applies its default.
+  const [aiOptions, setAiOptions] = useState<Partial<SourceAiOptions>>({});
   const [error, setError] = useState<string | null>(null);
   const [createdId, setCreatedId] = useState('');
   /**
-   * Selects a built-in row and resets use, realtime override, options (default section), AI switches and error. The AI
-   * switches start at the row's data-kind defaults (`default_graph_enabled`, `default_rag_index_enabled`), so the enable
-   * call sends the same values the server would apply when a flag is omitted.
+   * Selects a built-in row and resets use, realtime override, options (default section), touched AI switches and error.
+   * Touched AI switches are cleared so the next enable sends only what the owner changes on this row.
    */
   const pick = (row: BuiltinSource) => {
     setSelected(row);
     setUse('personal');
     setRealtimeModeOverride(null);
     setOptionValues({ feed_sections: row.default_section ? [row.default_section] : undefined });
-    setAiOptions({ graph_enabled: row.default_graph_enabled, rag_index_enabled: row.default_rag_index_enabled });
+    setAiOptions({});
     setError(null);
   };
   return {

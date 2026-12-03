@@ -142,6 +142,13 @@ describe('useConnectorEditor draft', () => {
     expect(saved.result.current.aiOptions).toEqual({ graph_enabled: false, rag_index_enabled: false });
   });
 
+  it('setAiOptions replaces the switch state so an unticked RAG switch is kept false', async () => {
+    const { result } = mount();
+    await waitFor(() => expect(result.current.catalog.length).toBeGreaterThan(0));
+    act(() => result.current.setAiOptions({ ...result.current.aiOptions, rag_index_enabled: false }));
+    expect(result.current.aiOptions).toEqual({ graph_enabled: true, rag_index_enabled: false });
+  });
+
   it('changeConfiguration edits one field, bumps the draft version and drops the validation', async () => {
     const { result } = mount();
     act(() => result.current.setValidation({ at: 'now', generation: 1, revision: 0 }));

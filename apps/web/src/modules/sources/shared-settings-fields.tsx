@@ -2,10 +2,10 @@
 
 import { useTranslations } from 'next-intl';
 import { useState } from 'react';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { SourceAiSwitches } from './source-ai-switches';
 import type { SharedSettings } from './starter-packs';
 
 /** Interval choices the server accepts for a source schedule, in minutes. */
@@ -188,24 +188,8 @@ export function SharedSettingsFields({ value, onChange }: { value: SharedSetting
           />
         </div>
       </div>
-      <div className="flex flex-wrap gap-4">
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="starter-shared-graph"
-            checked={value.graph_enabled ?? false}
-            onCheckedChange={(next) => patch({ graph_enabled: next === true })}
-          />
-          <Label htmlFor="starter-shared-graph">{t('starter.sharedGraph')}</Label>
-        </div>
-        <div className="flex items-center gap-2">
-          <Checkbox
-            id="starter-shared-rag"
-            checked={value.rag_index_enabled ?? true}
-            onCheckedChange={(next) => patch({ rag_index_enabled: next === true })}
-          />
-          <Label htmlFor="starter-shared-rag">{t('starter.sharedRag')}</Label>
-        </div>
-      </div>
+      {/* Untouched AI flags stay unset (mixed) so the create request omits them and each source keeps its own default. */}
+      <SourceAiSwitches value={value} onChange={patch} />
     </fieldset>
   );
 }
