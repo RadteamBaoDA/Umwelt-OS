@@ -566,6 +566,8 @@ _LAZY_DTO_MODULES = {
     "FREE_PROVIDER_SPECS": "modules.connectors.provider_specs",
     "MAX_IMPORT_BYTES": "modules.connectors.providers.manual_finance",
     "get_provider_spec": "modules.connectors.provider_specs",
+    "source_ai_defaults": "modules.connectors.ai_defaults",
+    "SourceAiDefaults": "modules.connectors.ai_defaults",
     "get_realtime_tier": "modules.connectors.provider_specs",
     "parse_finance_import": "modules.connectors.providers.manual_finance",
     "render_finance_markdown": "modules.connectors.providers.manual_finance",
@@ -608,6 +610,12 @@ def __getattr__(name: str) -> _Any:
 
 
 if TYPE_CHECKING:
+    from modules.connectors.ai_defaults import (
+        SourceAiDefaults as SourceAiDefaults,
+    )
+    from modules.connectors.ai_defaults import (
+        source_ai_defaults as source_ai_defaults,
+    )
     from modules.connectors.provider_specs import (
         FREE_PROVIDER_SPECS as FREE_PROVIDER_SPECS,
     )
