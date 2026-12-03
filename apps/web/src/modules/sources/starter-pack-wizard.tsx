@@ -1,6 +1,6 @@
 'use client';
 
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslations } from 'next-intl';
 import { useEffect, useState, type Dispatch, type SetStateAction } from 'react';
 import { Badge } from '@/components/ui/badge';
@@ -16,6 +16,7 @@ import {
   createScopedSource,
   enableBuiltinSource,
   getConnectorCatalog,
+  getConnectorConfiguration,
   intervalBelowMinimum,
   listBuiltinSources,
   listSources,
@@ -614,6 +615,40 @@ function useStarterSources() {
   return { builtins, existing, catalog };
 }
 
+/** Identifying configuration of an existing scoped source, keyed by source id (see `IDENTITY_KEYS`). */
+type SourceConfigs = Map<string, Record<string, unknown>>;
+
+/**
+ * Loads the configuration of each non-archived source whose provider is one of `providers`, one request per source, so a
+ * renamed copy of a scoped row can still be recognised. Never blocks: sources whose request is pending or failed are simply
+ * absent from the result and the matcher falls back to the name.
+ *
+ * @param sources The owner's sources (empty until loaded).
+ * @param providers Providers of the scoped rows currently shown.
+ * @returns Loaded configurations keyed by source id.
+ */
+function useScopedConfigs(sources: Source[], providers: Set<string>): SourceConfigs {
+  const candidates = sources.filter((source) => source.status !== 'archived' && source.provider != null && providers.has(source.provider));
+  const results = useQueries({
+    queries: candidates.map((source) => ({
+      queryKey: connectorKeys.configuration(source.id),
+      queryFn: ({ signal }: { signal: AbortSignal }) => getConnectorConfiguration(source.id, signal),
+      staleTime: 60_000,
+    })),
+  });
+  const configs: SourceConfigs = new Map();
+  results.forEach((result, i) => {
+    const config = result.data?.configuration;
+    if (config) configs.set(candidates[i].id, config as Record<string, unknown>);
+  });
+  return configs;
+}
+
+/** Providers of the scoped rows among `items`. */
+function scopedProviders(items: PackItem[]): Set<string> {
+  return new Set(items.flatMap((item) => (item.kind === 'scoped' ? [item.provider] : [])));
+}
+
 type RunDeps = {
   csrfToken: string;
   builtinById: Map<string, BuiltinSource>;
@@ -674,24 +709,57 @@ function fillDeviceLocation(item: PackItem, setText: (id: string, value: string)
   );
 }
 
-/** True when the owner already has this item (a built-in with a source, or a non-archived source of the same provider and default name), so it is shown as added and not preselected. */
-function isItemAdded(item: PackItem, builtinById: Map<string, BuiltinSource>, sources: Source[], defaultName: string): boolean {
+/** Configuration keys that say which thing a scoped source watches; everything else (interval, limits, defaults) is a tunable. */
+const IDENTITY_KEYS = [
+  'github_owner',
+  'github_repository',
+  'arxiv_category',
+  'weather_latitude',
+  'weather_longitude',
+  'news_query',
+  'news_site',
+  'news_locale',
+] as const;
+
+/** Compares two identity values: queries exactly after trimming, other strings trimmed and case-insensitive, the rest strictly. */
+function identityEqual(key: string, a: unknown, b: unknown): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string') return a === b;
+  return key === 'news_query' ? a.trim() === b.trim() : a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+/** True when the owner already has this item (a built-in with a source, or a non-archived source that is the scoped row), so it is shown as added and not preselected. */
+function isItemAdded(
+  item: PackItem,
+  builtinById: Map<string, BuiltinSource>,
+  sources: Source[],
+  defaultName: string,
+  configs: SourceConfigs,
+): boolean {
   if (item.kind === 'builtin') return builtinById.get(item.provider)?.source_id != null;
-  return sources.some((source) => source.status !== 'archived' && scopedSourceMatches(item, source, defaultName));
+  return sources.some((source) => source.status !== 'archived' && scopedSourceMatches(item, source, defaultName, configs));
 }
 
 /**
- * Whether a source is the owner's copy of a scoped item: same provider and, compared case-insensitively, the default name.
- * TVMaze was a name-matched built-in before it became a scoped item, so for it any source of the provider counts.
+ * Whether a source is the owner's copy of a scoped item. When the source's loaded configuration sets any of the row's
+ * identifying keys, those keys decide (so a renamed copy matches and a same-named source watching something else does not).
+ * Otherwise (configuration not loaded, failed, or without identifying keys) it falls back to same provider and, compared
+ * case-insensitively, the default name. TVMaze was a name-matched built-in before it became a scoped item, so for it any
+ * source of the provider counts.
  *
  * @param item Scoped row being checked.
  * @param source One of the owner's sources.
  * @param defaultName Default display name of the row.
+ * @param configs Loaded configurations keyed by source id.
  * @returns True when the source stands for the row.
  */
-function scopedSourceMatches(item: PackItem, source: Source, defaultName: string): boolean {
-  const anyName = item.provider === 'tvmaze_schedule';
-  return source.provider === item.provider && (anyName || source.name.trim().toLowerCase() === defaultName.trim().toLowerCase());
+function scopedSourceMatches(item: PackItem, source: Source, defaultName: string, configs: SourceConfigs): boolean {
+  if (item.kind !== 'scoped' || source.provider !== item.provider) return false;
+  if (item.provider === 'tvmaze_schedule') return true;
+  const wanted = scopedSpecFor(item, defaultEditText(item), defaultName, undefined).configuration as Record<string, unknown>;
+  const have = configs.get(source.id);
+  const keys = IDENTITY_KEYS.filter((key) => wanted[key] !== undefined && have?.[key] !== undefined);
+  if (have && keys.length > 0) return keys.every((key) => identityEqual(key, wanted[key], have[key]));
+  return source.name.trim().toLowerCase() === defaultName.trim().toLowerCase();
 }
 
 /**
@@ -703,6 +771,7 @@ function scopedSourceMatches(item: PackItem, source: Source, defaultName: string
  * @param builtinById Built-in rows keyed by provider.
  * @param sources The owner's sources.
  * @param defaultNameOf Default display name per row, used to match scoped sources.
+ * @param configs Loaded configurations keyed by source id.
  * @returns Source ids in row order, without duplicates.
  */
 function activeSourceIds(
@@ -710,6 +779,7 @@ function activeSourceIds(
   builtinById: Map<string, BuiltinSource>,
   sources: Source[],
   defaultNameOf: (item: PackItem) => string,
+  configs: SourceConfigs,
 ): string[] {
   const ids: string[] = [];
   for (const item of items) {
@@ -718,7 +788,7 @@ function activeSourceIds(
       if (row?.source_id && row.enabled) ids.push(row.source_id);
       continue;
     }
-    const match = sources.find((source) => source.status === 'active' && scopedSourceMatches(item, source, defaultNameOf(item)));
+    const match = sources.find((source) => source.status === 'active' && scopedSourceMatches(item, source, defaultNameOf(item), configs));
     if (match) ids.push(match.id);
   }
   return mergeIds(ids, []);
@@ -859,22 +929,20 @@ export function StarterPackWizard({
     item.kind === 'builtin' ? (builtinById.get(item.provider)?.label ?? item.provider) : t(item.nameKey);
   const nameOf = (item: PackItem) => edits.names[item.id] ?? defaultName(item);
   const textOf = (item: PackItem) => edits.texts[item.id] ?? defaultEditText(item);
-  const isAdded = (item: PackItem) => isItemAdded(item, builtinById, existing.data?.items ?? [], defaultName(item));
   const loaded = builtins.isSuccess && existing.isSuccess;
   const packs = visiblePacks(builtinById);
   const { mode, shared, setShared, shownPacks, templateOptions, chooseMode } = useTemplateChoice(packs, builtinById);
+  const shownItems = shownPacks.flatMap((pack) => pack.items);
+  const sources = existing.data?.items ?? [];
+  const configs = useScopedConfigs(sources, scopedProviders(shownItems));
+  const isAdded = (item: PackItem) => isItemAdded(item, builtinById, sources, defaultName(item), configs);
   const sharedFor = (item: PackItem) => sharedForRow(mode, shared, item);
   const { statuses, runItems, running, sourceIds, begin, retry } = useStarterRun(
     { csrfToken, builtinById, catalog: catalog.data ?? [], sharedFor, nameOf, textOf, onChanged },
     onSourceIdsChange,
   );
   const picked = shownPacks.flatMap((pack) => pack.items).filter((item) => !isAdded(item) && !edits.unchecked.has(item.id));
-  const activeIds = activeSourceIds(
-    shownPacks.flatMap((pack) => pack.items),
-    builtinById,
-    existing.data?.items ?? [],
-    defaultName,
-  );
+  const activeIds = activeSourceIds(shownItems, builtinById, sources, defaultName, configs);
   // Next is allowed with nothing new picked when active existing rows can still feed the gadget step.
   const ready =
     loaded &&

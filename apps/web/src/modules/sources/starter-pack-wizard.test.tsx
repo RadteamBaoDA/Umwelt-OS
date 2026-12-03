@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   getConnectorCatalog: vi.fn(),
   enableBuiltinSource: vi.fn(),
   createScopedSource: vi.fn(),
+  getConnectorConfiguration: vi.fn(),
 }));
 vi.mock('./api', async (original) => ({ ...(await original<typeof import('./api')>()), ...api }));
 const dashboardApi = vi.hoisted(() => ({
@@ -87,6 +88,7 @@ beforeEach(() => {
   ]);
   api.enableBuiltinSource.mockResolvedValue(row('hn_top'));
   api.createScopedSource.mockResolvedValue({ id: 'new' });
+  api.getConnectorConfiguration.mockRejectedValue(new Error('not loaded'));
 });
 afterEach(() => cleanup());
 
@@ -147,6 +149,30 @@ describe('StarterPackWizard', () => {
     wrap();
     const box = await screen.findByRole('checkbox', { name: /Add .*TVMaze/i });
     await waitFor(() => expect(box.getAttribute('aria-checked')).toBe('false'));
+  });
+
+  it('treats a renamed source with the same identifying config as already added', async () => {
+    api.listSources.mockResolvedValue({
+      items: [{ id: 's9', provider: 'arxiv', name: 'My papers', status: 'active' }],
+      next_cursor: null,
+    });
+    api.getConnectorConfiguration.mockResolvedValue({ configuration: { arxiv_category: ' CS.ai ', schedule_interval_minutes: 720 } });
+    wrap();
+    const box = await screen.findByRole('checkbox', { name: 'Add arXiv papers' });
+    await waitFor(() => expect(box.getAttribute('aria-checked')).toBe('false'));
+    expect(api.getConnectorConfiguration).toHaveBeenCalledWith('s9', expect.anything());
+  });
+
+  it('does not treat the same provider with a different config as added', async () => {
+    api.listSources.mockResolvedValue({
+      items: [{ id: 's9', provider: 'arxiv', name: 'arXiv', status: 'active' }],
+      next_cursor: null,
+    });
+    api.getConnectorConfiguration.mockResolvedValue({ configuration: { arxiv_category: 'cs.CL' } });
+    wrap();
+    const box = await screen.findByRole('checkbox', { name: 'Add arXiv papers' });
+    await waitFor(() => expect(api.getConnectorConfiguration).toHaveBeenCalled());
+    await waitFor(() => expect(box.getAttribute('aria-checked')).toBe('true'));
   });
 
   it('notes when the provider floor raises a starter interval', async () => {
