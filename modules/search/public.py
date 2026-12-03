@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import HTTPException
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
-from sqlalchemy import Select, and_, false, func, or_, select, text
+from sqlalchemy import Select, TextClause, and_, false, func, or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -35,10 +35,15 @@ from modules.knowledge.documents.public import (
     DocumentVersionReadProjection as DocumentVersion,
 )
 from modules.search.indexing import (
+    BIT_RERANK_CANDIDATES,
+    VectorTier,
     configured_embedding,
     embedding_values,
     gateway,
+    previous_generation_authority,
     purge_version_embeddings,  # noqa: F401  # public re-export (Search owner contract)
+    vector_expression,
+    vector_tier,
 )
 from modules.search.models import IndexGeneration, SearchIndexItem
 from modules.search.schemas import (
@@ -60,6 +65,9 @@ from modules.tasks.public import TaskFilter, TaskPage
 MAX_CANDIDATES = 500
 MAX_RANKED_CANDIDATES = MAX_CANDIDATES * 2
 FALLBACK_WARNING = "Semantic search unavailable"
+PREVIOUS_INDEX_DENIED_WARNING = (
+    "Previous index cannot be searched: embedding consent for its provider was revoked"
+)
 _QUERY_VECTOR_CACHE_MAX = 128
 _QUERY_VECTOR_CACHE_TTL_SECONDS = 60.0
 _QUERY_VECTOR_CACHE: dict[tuple[Any, ...], tuple[float, list[float]]] = {}
@@ -470,6 +478,57 @@ async def _lexical_ids(
     return list((await session.scalars(statement)).all())
 
 
+# Joins shared by every tier's candidate query. Filters are appended to the innermost WHERE.
+_VECTOR_FROM = (
+    "FROM search_index_items i "
+    "JOIN search_index_generations g ON g.id = i.generation_id "
+    "JOIN document_chunks c ON c.id = i.chunk_id "
+    "JOIN document_versions v ON v.id = c.document_version_id "
+    "JOIN documents d ON d.id = v.document_id "
+    "JOIN sources s ON s.id = d.source_id "
+)
+
+
+def _vector_statement(tier: VectorTier, dimensions: int, where_sql: str) -> tuple[TextClause, int]:
+    """Return the bounded cosine candidate query for one storage tier and its ``hnsw.ef_search``.
+
+    ``where_sql`` holds every filter (generation literal, workspace, destination, source fences,
+    request filters) and is placed before the first LIMIT, so the index predicate and fences apply
+    before candidates are cut. The inner ORDER BY is the bare index expression so the HNSW index can
+    serve it (an extra sort key disables index ordering); the outer sort keeps ties deterministic.
+
+    ``vector`` and ``halfvec`` order by the index expression directly. ``bit`` (Hamming on
+    ``binary_quantize``) fetches ``:candidates`` rows, then reranks them by exact cosine on the full
+    vector and returns ``:limit`` rows. Callers must bind ``candidates`` for the bit tier.
+    """
+    if tier == "bit":
+        hamming = vector_expression("bit", dimensions, "i.embedding")
+        exact = f"q.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions}))"
+        statement = text(
+            "SELECT t.chunk_id FROM ("  # noqa: S608  # interpolates only an int dimension and fixed clause fragments; values are bound
+            f"SELECT q.chunk_id AS chunk_id, {exact} AS dist FROM ("
+            f"SELECT i.chunk_id AS chunk_id, i.embedding AS embedding {_VECTOR_FROM}"
+            f"WHERE {where_sql} "
+            f"ORDER BY {hamming} <~> binary_quantize(CAST(:embedding AS vector({dimensions}))) "
+            "LIMIT :candidates"
+            ") q ORDER BY dist LIMIT :limit"
+            ") t ORDER BY t.dist, t.chunk_id"
+        )
+        return statement, 1000
+    distance = (
+        f"{vector_expression(tier, dimensions, 'i.embedding')} "
+        f"<=> CAST(:embedding AS {tier}({dimensions}))"
+    )
+    statement = text(
+        "SELECT t.chunk_id FROM ("  # noqa: S608  # interpolates only an int dimension and fixed clause fragments; values are bound
+        f"SELECT i.chunk_id AS chunk_id, {distance} AS dist {_VECTOR_FROM}"
+        f"WHERE {where_sql} "
+        f"ORDER BY {distance} LIMIT :limit"
+        ") t ORDER BY t.dist, t.chunk_id"
+    )
+    return statement, 100
+
+
 async def _vector_ids(
     session: AsyncSession,
     request: SearchRequest,
@@ -534,26 +593,49 @@ async def _vector_ids(
     if request.filters.date_to is not None:
         clauses.append("coalesce(d.published_at, d.observed_at, v.observed_at) <= :date_to")
         params["date_to"] = request.filters.date_to
-    distance = f"i.embedding::vector({dimensions}) <=> CAST(:embedding AS vector({dimensions}))"
-    # The inner ORDER BY is the bare distance expression so the HNSW index can serve it (an extra
-    # chunk_id sort key disables index ordering); all filters stay before the LIMIT. The outer sort
-    # restores deterministic tie-breaking and order under relaxed iterative scans.
-    statement = text(
-        "SELECT t.chunk_id FROM ("  # noqa: S608  # interpolates only an int dimension and fixed clause fragments; values are bound
-        f"SELECT i.chunk_id AS chunk_id, {distance} AS dist FROM search_index_items i "
-        "JOIN search_index_generations g ON g.id = i.generation_id "
-        "JOIN document_chunks c ON c.id = i.chunk_id "
-        "JOIN document_versions v ON v.id = c.document_version_id "
-        "JOIN documents d ON d.id = v.document_id "
-        "JOIN sources s ON s.id = d.source_id "
-        f"WHERE {' AND '.join(clauses)} "
-        f"ORDER BY {distance} LIMIT :limit"
-        ") t ORDER BY t.dist, t.chunk_id"
-    )
+    tier = vector_tier(dimensions)
+    statement, ef_search = _vector_statement(tier, dimensions, " AND ".join(clauses))
+    if tier == "bit":
+        params["candidates"] = BIT_RERANK_CANDIDATES
     # Transaction-local: filtered HNSW scans keep scanning until LIMIT rows survive the filters.
     await session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
-    await session.execute(text("SET LOCAL hnsw.ef_search = 100"))
+    await session.execute(text(f"SET LOCAL hnsw.ef_search = {ef_search}"))
     return list((await session.scalars(statement, params)).all())
+
+
+def _may_send_embedding(
+    generation: IndexGeneration,
+    previous: bool,
+    config: AIExecutionConfig,
+    mapping: ModelMapping | None,
+    policy: RequestPolicy,
+) -> bool:
+    """Return whether the live privacy policy lets the query embedding go to the serving provider.
+
+    Pure. For the current generation this is ``may_send`` on the current embedding mapping. For a previous
+    generation (``previous``) it is ``may_send`` on that generation's frozen provider/model, so consent,
+    credential, destination and local-only rules apply to the OLD provider too; a deleted provider, a
+    policy-denied endpoint or a legacy generation without a provider all deny.
+    """
+    send_mapping: ModelMapping | None = mapping
+    if previous:
+        if generation.provider_id is None:
+            return False
+        send_config, send_mapping, send_policy = previous_generation_authority(
+            generation, config, policy
+        )
+        if send_config.endpoint_policy_denied:
+            return False
+    else:
+        send_config, send_mapping, send_policy = config, mapping, policy
+    return may_send(
+        send_policy,
+        "embedding",
+        send_mapping,
+        send_config.endpoint_destination_id or "remote",
+        bool(send_config.gateway_api_key),
+        "embeddings",
+    )
 
 
 async def _embed_query_vector(
@@ -576,8 +658,13 @@ async def _embed_query_vector(
     ]
     | None,
     release_during_embed: bool,
+    previous: bool = False,
 ) -> list[float]:
     """Return the query embedding, from the short-lived cache or a freshly authorized gateway call.
+
+    ``config``/``mapping``/``policy`` are the CURRENT embedding authority. With ``previous`` the query is
+    embedded through ``generation``'s own frozen provider/model/size (so its vectors stay comparable) while
+    the current authority must stay unchanged and the live policy must still permit the old provider.
 
     First-page requests (offset == 0) always verify live gateway embedding authority; paginated
     continuation pages (offset > 0) reuse a fresh cached vector when authority matches (never when
@@ -586,11 +673,15 @@ async def _embed_query_vector(
     ``release_during_embed`` the read-only transaction is committed before the call and after each
     recheck. Raises ``ValueError`` when the response model identity differs from the generation's.
     """
+    send_mapping: ModelMapping = mapping
+    send_policy: RequestPolicy = policy
+    if previous:
+        _, send_mapping, send_policy = previous_generation_authority(generation, config, policy)
     cache_key = _query_vector_cache_key(
         scope.workspace_id,
         generation,
         config,
-        mapping,
+        send_mapping,
         request.query,
     )
     cached_values = (
@@ -623,14 +714,7 @@ async def _embed_query_vector(
             or latest.endpoint_destination_id != config.endpoint_destination_id
             or latest.gateway_identity != config.gateway_identity
             or latest_mapping != mapping
-            or not may_send(
-                latest_policy,
-                "embedding",
-                latest_mapping,
-                latest.endpoint_destination_id or "remote",
-                bool(latest.gateway_api_key),
-                "embeddings",
-            )
+            or not _may_send_embedding(generation, previous, latest, latest_mapping, latest_policy)
         ):
             raise PrivacyPolicyDenied("Search embedding denied by current settings")
         if before_embedding_send is not None:
@@ -645,9 +729,9 @@ async def _embed_query_vector(
 
     if release_during_embed:
         await session.commit()
-    response = await gateway(config, redis, recheck_send, scope=scope).embed(
-        "embedding", mapping, policy, [request.query]
-    )
+    response = await gateway(
+        config, redis, recheck_send, scope=scope, mapping=send_mapping if previous else None
+    ).embed("embedding", send_mapping, send_policy, [request.query], before_send=recheck_send)
     values, returned_model = embedding_values(response, generation.dimensions)
     if returned_model != generation.response_model_id:
         raise ValueError("Embedding response identity changed")
@@ -675,7 +759,9 @@ async def _hybrid_vector_candidates(
 ) -> tuple[list[UUID], str, list[str]]:
     """Run the vector leg of a hybrid search; return ``(vector_ids, effective_mode, warnings)``.
 
-    Any gateway/Redis/value/OS failure, a database error (after rollback) or an HTTP-shaped 503
+    Serves from the active generation even when the embedding settings have since changed (see
+    ``previous_generation_authority``); if the live policy no longer permits that generation's provider it
+    degrades to lexical with ``PREVIOUS_INDEX_DENIED_WARNING`` added. Any gateway/Redis/value/OS failure, a database error (after rollback) or an HTTP-shaped 503
     degrades to lexical-only with ``FALLBACK_WARNING``; other HTTP-shaped errors propagate.
     """
     generation = await session.scalar(
@@ -692,12 +778,22 @@ async def _hybrid_vector_candidates(
             generation is None
             or generation.dimensions is None
             or mapping is None
-            or mapping.model != generation.model_id
-            or mapping.version != generation.model_version
-            or generation.gateway_identity != config.model_identity
             or not policy.embeddings_allowed
         ):
             raise ValueError("No permitted active embedding generation")
+        # The active generation keeps serving after the embedding settings change, until the new generation
+        # activates: its vectors stay valid in their own space. We just embed the query through the
+        # generation's own provider/model/size (previous_generation_authority), never the current mapping.
+        previous = (
+            mapping.model != generation.model_id
+            or mapping.version != generation.model_version
+            or generation.gateway_identity != config.embedding_identity
+        )
+        if previous and generation.provider_id is None:
+            raise ValueError("Previous generation has no recorded embedding provider")
+        if previous and not _may_send_embedding(generation, True, config, mapping, policy):
+            # Authorization is never bypassed for the old provider: revoked consent means keyword-only.
+            return [], "lexical", [FALLBACK_WARNING, PREVIOUS_INDEX_DENIED_WARNING]
         values = await _embed_query_vector(
             session,
             redis,
@@ -714,6 +810,7 @@ async def _hybrid_vector_candidates(
             multi_workspace_enabled=multi_workspace_enabled,
             before_embedding_send=before_embedding_send,
             release_during_embed=release_during_embed,
+            previous=previous,
         )
         vector = await _vector_ids(
             session,

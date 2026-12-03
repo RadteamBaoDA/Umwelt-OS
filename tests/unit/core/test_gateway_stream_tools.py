@@ -215,3 +215,33 @@ async def test_embed_cohere_uses_native_body_and_normalizes_reply() -> None:
         "embedding_types": ["float"],
     }
     assert out["data"] == [{"index": 0, "embedding": [0.1, 0.2]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [(1536, {"input": ["hi"], "dimensions": 1536}), (None, {"input": ["hi"]})],
+)
+async def test_embed_sends_dimensions_only_when_requested(
+    requested: int | None, expected: dict[str, Any]
+) -> None:
+    """OpenAI-shape embed bodies carry ``dimensions`` only when the mapping requests it; cohere never does."""
+    gw = _gateway()
+    seen: dict[str, Any] = {}
+
+    async def fake_request(*args: Any, **k: Any) -> Any:
+        seen["payload"] = args[5]
+        return {"data": []}
+
+    mapping = ModelMapping(
+        model="gemini/gemini-embedding-001",
+        destination="remote",
+        dimensions=requested,
+        requested_dimensions=requested,
+    )
+    with patch.object(ModelGateway, "_request", side_effect=fake_request):
+        await gw.embed("embedding", mapping, POLICY, ["hi"])
+        assert seen["payload"] == expected
+        cohere = mapping.model_copy(update={"model": "cohere/embed-v3"})
+        await gw.embed("embedding", cohere, POLICY, ["hi"])
+    assert "dimensions" not in seen["payload"]

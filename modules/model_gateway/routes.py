@@ -241,6 +241,136 @@ async def _run_capability_probe(
     return await client.chat(role, mapping, policy, message, probe=True)
 
 
+# Mirrors modules.search.indexing MAX_VECTOR_DIMENSIONS (largest accepted embedding); a module may not import it.
+_MAX_INDEX_DIMENSIONS = 4096
+# Sizes offered when a model can reduce its vectors; only those below the model's native size are listed.
+_STANDARD_DIMENSIONS = (256, 512, 768, 1024, 1536, 2000, 3072, 4096)
+_REDUCTION_PROBE = (
+    256  # one extra call that tells whether the provider honours ``dimensions`` at all
+)
+
+
+def _draft_mapping(body: DraftProbeRequest) -> ModelMapping:
+    """Build the transient mapping for a draft probe; ``requested_dimensions`` is embeddings-only.
+
+    Pure (no provider or database I/O), so a non-embedding size request is rejected with 422 before any
+    credential is resolved.
+    """
+    if body.requested_dimensions is not None and body.capability != "embeddings":
+        raise HTTPException(status_code=422, detail="Requested dimensions apply to embeddings only")
+    return ModelMapping(
+        model=body.model,
+        version=body.version,
+        destination="remote",
+        requested_dimensions=body.requested_dimensions,
+    )
+
+
+async def _reduction_supported(
+    client: ModelGateway,
+    role: str,
+    mapping: ModelMapping,
+    policy: RequestPolicy,
+) -> bool:
+    """Return True when the provider returns a 256-dim vector for a ``dimensions=256`` request.
+
+    Never fails the probe: a refusal, an unknown-parameter error or an unusable reply means "not reducible"
+    and the model keeps its native size. ``PrivacyPolicyDenied`` is a ``ModelGatewayError`` subclass, so it is
+    re-raised first to keep the privacy denial visible to the caller.
+    """
+    try:
+        reply = await client.embed(
+            role,
+            mapping.model_copy(update={"requested_dimensions": _REDUCTION_PROBE}),
+            policy,
+            ["Synthetic capability probe."],
+            probe=True,
+        )
+    except PrivacyPolicyDenied:
+        raise
+    except (CapabilityUnsupported, ModelGatewayError, ValueError):
+        return False
+    return _capability_proved("embeddings", reply) and (
+        len(reply["data"][0]["embedding"]) == _REDUCTION_PROBE
+    )
+
+
+async def _probe_embedding_dimensions(
+    client: ModelGateway,
+    role: str,
+    mapping: ModelMapping,
+    policy: RequestPolicy,
+    response: Any,
+) -> tuple[Any, dict[str, object]]:
+    """Decide the vector size of a supported embeddings probe; return ``(response, fields)``.
+
+    ``response`` is the first probe reply and must already satisfy ``_capability_proved``. Outcomes:
+
+    - ``mapping.requested_dimensions`` set (owner picked a size, or a saved size): the reply must have exactly
+      that length, else ``ModelGatewayError``; no further call. Fields: ``dimensions``, ``requested_dimensions``.
+    - Native size above ``_MAX_INDEX_DIMENSIONS``: one call requests 4096; it must come back 4096 long, else
+      ``ModelGatewayError``. Fields include ``native_dimensions`` and the 4096 size as default and request.
+    - Otherwise the native size is the default; one extra 256-dim call (``_reduction_supported``) decides
+      whether ``dimension_options`` lists the standard sizes below native, or only the native size.
+
+    Fields always carry ``dimensions`` (the default size) and ``dimension_options``; a provider that cannot
+    reduce, or a refused reduction probe, offers only the native size. Performs provider I/O; gateway and
+    policy exceptions propagate to the route, which maps them to a failed probe or a 403.
+    """
+    got = len(response["data"][0]["embedding"])
+    if mapping.requested_dimensions is not None:
+        if got != mapping.requested_dimensions:
+            raise ModelGatewayError(
+                f"Embedding model returned {got} dimensions; the provider ignored the dimensions request"
+            )
+        return response, {
+            "dimensions": got,
+            "requested_dimensions": got,
+        }
+    native = got
+    requested: int | None = None
+    if native > _MAX_INDEX_DIMENSIONS:
+        reduced = await client.embed(
+            role,
+            mapping.model_copy(update={"requested_dimensions": _MAX_INDEX_DIMENSIONS}),
+            policy,
+            ["Synthetic capability probe."],
+            probe=True,
+        )
+        if not (
+            _capability_proved("embeddings", reduced)
+            and len(reduced["data"][0]["embedding"]) == _MAX_INDEX_DIMENSIONS
+        ):
+            raise ModelGatewayError(
+                f"Embedding model returns {native} dimensions (index limit {_MAX_INDEX_DIMENSIONS}) "
+                "and the provider ignored the dimensions request"
+            )
+        response, requested, default, reducible = (
+            reduced,
+            _MAX_INDEX_DIMENSIONS,
+            _MAX_INDEX_DIMENSIONS,
+            True,
+        )
+    else:
+        default = native
+        reducible = native > _REDUCTION_PROBE and await _reduction_supported(
+            client, role, mapping, policy
+        )
+    options = (
+        sorted({d for d in _STANDARD_DIMENSIONS if d < default} | {default})
+        if reducible
+        else [default]
+    )
+    fields: dict[str, object] = {
+        "dimensions": default,
+        "native_dimensions": native,
+        "dimension_options": options,
+    }
+    if requested is not None:
+        fields["requested_dimensions"] = requested
+    return response, fields
+
+
 def _resolve_probe_target(
     base_config: Any,
     role: str,
@@ -300,6 +430,27 @@ def _draft_probe_policy(owner: Any, identity: str, destination: str | None) -> R
     )
 
 
+def _saved_probe_policy(config: Any) -> RequestPolicy:
+    """Build the request policy for a saved-role probe from the resolved execution config (pure).
+
+    Mirrors the live privacy settings: a saved probe is authorized only as far as the owner's current remote
+    reasoning/embedding flags and destination allowlists allow, unlike the transient draft policy.
+    """
+    destination = config.endpoint_destination_id
+    return RequestPolicy(
+        workspace_id=config.workspace_id,
+        actor_user_id=config.actor_user_id,
+        membership_revision=config.membership_revision,
+        gateway_identity=config.gateway_identity,
+        reasoning_allowed=config.privacy.allow_remote_reasoning,
+        embeddings_allowed=config.privacy.allow_remote_embeddings,
+        permitted_destinations=frozenset({destination} if destination else set()),
+        reasoning_destinations=frozenset(config.privacy.reasoning_destinations),
+        embedding_destinations=frozenset(config.privacy.embedding_destinations),
+        configuration_revision=config.configuration_revision,
+    )
+
+
 @router.post("/draft-test", dependencies=[Depends(require_budget("model_probe", 10, 60))])
 async def probe_draft(
     request: Request,
@@ -309,13 +460,15 @@ async def probe_draft(
 ) -> dict[str, object]:
     """Probe an unsaved remote draft with synthetic input and transient authorization.
 
-    A supported ``embeddings`` probe also returns ``dimensions``, the length of the returned vector. The optional
-    body ``role`` only labels telemetry; a draft never selects or stores a saved role mapping.
+    A supported ``embeddings`` probe also returns ``dimensions`` (the default size to save), ``native_dimensions``,
+    ``dimension_options`` (sizes the provider honours) and, when a size was requested, ``requested_dimensions``;
+    see ``_probe_embedding_dimensions``. The optional body ``role`` only labels telemetry; a draft never selects
+    or stores a saved role mapping.
     """
     role = body.role or "chat"
     settings: Settings = request.app.state.settings
     redis: Redis = request.app.state.redis
-    mapping = ModelMapping(model=body.model, version=body.version, destination="remote")
+    mapping = _draft_mapping(body)
     config = await ai_settings.get_ai_execution_config(session, settings, redis, scope=_owner)
     endpoint, kind = ai_settings.resolve_draft_endpoint(
         config, str(body.base_url) if body.base_url else None, body.kind, body.provider_id, settings
@@ -369,19 +522,21 @@ async def probe_draft(
         kind=kind,
     )
     detail = ""  # real failure reason for the owner; empty when supported
+    dim_fields: dict[str, object] = {}  # embeddings size fields; filled only when supported
     try:
         response = await _run_capability_probe(client, body.capability, role, mapping, policy)
         result = "supported" if _capability_proved(body.capability, response) else "unsupported"
         if result == "unsupported":
             detail = _NOT_PROVED
+        elif body.capability == "embeddings":
+            response, dim_fields = await _probe_embedding_dimensions(
+                client, role, mapping, policy, response
+            )
     except PrivacyPolicyDenied as exc:
         raise HTTPException(status_code=403, detail="Probe denied by privacy policy") from exc
     except CapabilityUnsupported as exc:
         detail, result = str(exc), "unsupported"
-    except (
-        ModelGatewayError,
-        ValueError,
-    ) as exc:  # unparseable gateway reply: truthful failure, not a 500
+    except (ModelGatewayError, ValueError) as exc:  # unparseable reply: failed probe, not a 500
         detail, result = str(exc), "failed"
     await recheck_send()
     out: dict[str, object] = {
@@ -394,10 +549,7 @@ async def probe_draft(
         "result": result,
         "detail": detail,
     }
-    if body.capability == "embeddings" and result == "supported":
-        out["dimensions"] = len(
-            response["data"][0]["embedding"]
-        )  # _capability_proved guarantees this shape
+    out.update(dim_fields)
     return out
 
 
@@ -424,18 +576,7 @@ async def probe_model(
     if mapping is None:
         raise HTTPException(status_code=409, detail="Configure this model role first")
     destination = config.endpoint_destination_id
-    policy = RequestPolicy(
-        workspace_id=config.workspace_id,
-        actor_user_id=config.actor_user_id,
-        membership_revision=config.membership_revision,
-        gateway_identity=config.gateway_identity,
-        reasoning_allowed=config.privacy.allow_remote_reasoning,
-        embeddings_allowed=config.privacy.allow_remote_embeddings,
-        permitted_destinations=frozenset({destination} if destination else set()),
-        reasoning_destinations=frozenset(config.privacy.reasoning_destinations),
-        embedding_destinations=frozenset(config.privacy.embedding_destinations),
-        configuration_revision=config.configuration_revision,
-    )
+    policy = _saved_probe_policy(config)
     local = (destination or "").startswith("local:")  # local providers need no remote consent
     if (
         body.capability in {"embeddings", "reranking"}
@@ -496,11 +637,17 @@ async def probe_model(
         kind=config.gateway_kind,
     )
     detail = ""  # real failure reason for the owner; empty when supported
+    dim_fields: dict[str, object] = {}  # embeddings size fields; filled only when supported
     try:
         response = await _run_capability_probe(client, body.capability, role, mapping, policy)
         proved = _capability_proved(body.capability, response)
         if not proved:
             detail = _NOT_PROVED
+        elif body.capability == "embeddings":
+            # A saved requested size is verified here; otherwise the native size is re-checked the same way.
+            _, dim_fields = await _probe_embedding_dimensions(
+                client, role, mapping, policy, response
+            )
         result = ai_settings.new_capability_result(
             role,
             mapping,
@@ -558,4 +705,4 @@ async def probe_model(
         ) from exc
     finally:
         await session.rollback()
-    return {**result.model_dump(mode="json"), "detail": detail}
+    return {**result.model_dump(mode="json"), "detail": detail, **dim_fields}

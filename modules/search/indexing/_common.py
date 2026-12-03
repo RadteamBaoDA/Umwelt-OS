@@ -6,6 +6,7 @@ import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
+from typing import Literal
 from uuid import UUID
 
 from redis.asyncio import Redis
@@ -14,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import Settings
 from core.errors import ConflictError, ForbiddenError
-from core.model_gateway.client import ModelGateway
+from core.model_gateway.client import ModelGateway, ModelGatewayUnavailable
 from core.model_gateway.policy import may_send
 from core.model_gateway.schemas import AIExecutionConfig, ModelMapping, RequestPolicy
 from core.realtime import commit_with_replay, make_index_change
@@ -33,7 +34,17 @@ from modules.search.models import IndexGeneration, SearchIndexItem
 from modules.settings import public as ai_settings
 from modules.sources.public import SourceReadProjection as Source
 
-MAX_VECTOR_DIMENSIONS = 2000  # pgvector HNSW vector index limit.
+# pgvector HNSW limits per storage type: ``vector`` 2000 dimensions, ``halfvec`` 4000.
+HNSW_VECTOR_MAX = 2000
+HNSW_HALFVEC_MAX = 4000
+
+# Largest accepted embedding. Sizes above HNSW_HALFVEC_MAX are served by the bit tier.
+MAX_VECTOR_DIMENSIONS = 4096
+
+# Hamming candidates fetched per bit-tier query, reranked by exact cosine before the final cut.
+BIT_RERANK_CANDIDATES = 2000
+
+VectorTier = Literal["vector", "halfvec", "bit"]
 
 
 AUTO_INDEX_CURSOR_KEY = "search:auto:generation-cursor"
@@ -190,6 +201,52 @@ async def _commit_index_change(
     )
 
 
+def _rate_limited(exc: BaseException) -> bool:
+    """Return True when an embedding failure is a provider rate limit or an open gateway breaker.
+
+    Both say nothing about the chunk: ``ModelGatewayUnavailable`` is raised while the per-upstream breaker
+    is open (or for a long 429 Retry-After), and a plain ``ModelGatewayError`` wraps the SDK status error
+    of a 429 that survived the single gateway retry. Callers leave such items pending instead of failing
+    them, so the same generation resumes on the next pass. Pure: inspects only the exception and its
+    ``__cause__``; no openai import, so modules do not depend on the SDK.
+    """
+    if isinstance(exc, ModelGatewayUnavailable):
+        return True
+    return getattr(exc.__cause__, "status_code", None) == 429
+
+
+def vector_tier(dimensions: int) -> VectorTier:
+    """Return the HNSW storage tier that serves a generation of ``dimensions`` (``1..4096``).
+
+    ``vector`` up to 2000 (the pre-existing index shape), ``halfvec`` from 2001 to 4000, ``bit``
+    (Hamming on ``binary_quantize``, exact cosine rerank in the query) from 4001 to 4096.
+
+    Raises:
+        ValueError: ``dimensions`` is outside ``1..MAX_VECTOR_DIMENSIONS``.
+    """
+    if not 1 <= dimensions <= MAX_VECTOR_DIMENSIONS:
+        raise ValueError("Invalid generation dimensions")
+    if dimensions <= HNSW_VECTOR_MAX:
+        return "vector"
+    if dimensions <= HNSW_HALFVEC_MAX:
+        return "halfvec"
+    return "bit"
+
+
+def vector_expression(tier: VectorTier, dimensions: int, column: str = "embedding") -> str:
+    """Return the cast expression indexed by the tier's HNSW index and ordered by the query.
+
+    The index (``search_index_items``, unqualified ``embedding``) and the query (``i.embedding``)
+    must produce the same expression text, otherwise the planner cannot use the partial index.
+    Only pass a trusted column reference; the result is interpolated into SQL.
+    """
+    if tier == "vector":
+        return f"{column}::vector({dimensions})"
+    if tier == "halfvec":
+        return f"{column}::halfvec({dimensions})"
+    return f"binary_quantize({column})::bit({dimensions})"
+
+
 def _vector_literal(values: list[float]) -> str:
     """Serialize a validated float vector into a pgvector literal outside locked transactions."""
     return json.dumps(values)
@@ -242,11 +299,18 @@ def gateway(
     before_send: Callable[[], Awaitable[None]],
     *,
     scope: Scope,
+    mapping: ModelMapping | None = None,
 ) -> ModelGateway:
-    """Construct the model gateway bound to one scope, config revision, identity and fresh send check."""
-    config = ai_settings.derive_for_role(
-        config, "embedding"
-    )  # embedding is this module's only role
+    """Construct the model gateway bound to one scope, config revision, identity and fresh send check.
+
+    The endpoint and key are those of the current embedding role's provider, or of ``mapping``'s provider
+    when given (a previous generation built through another provider).
+    """
+    config = (
+        ai_settings.derive_for_role(config, "embedding")  # embedding is this module's only role
+        if mapping is None
+        else ai_settings.derive_for_mapping(config, mapping)
+    )
     return ModelGateway(
         redis,
         config.gateway_base_url,
@@ -289,6 +353,38 @@ async def configured_embedding(
         configuration_revision=config.configuration_revision,
     )
     return config, config.defaults.resolve("embedding"), policy
+
+
+def previous_generation_authority(
+    generation: IndexGeneration, config: AIExecutionConfig, policy: RequestPolicy
+) -> tuple[AIExecutionConfig, ModelMapping, RequestPolicy]:
+    """Rebuild the send authority a previous (non-current) generation was built with.
+
+    Pure. Returns ``(config, mapping, policy)`` where the mapping is the generation's frozen model, version,
+    provider, size and ``dimensions`` request, the config points at that provider's endpoint and key, and the
+    policy permits only that provider's destination while keeping the CURRENT privacy fields (consent flag,
+    embedding destinations, local-only). Callers must still pass the result through ``may_send``, so a revoked
+    consent or removed provider denies the send. Raises ``ValueError`` for a legacy generation with no
+    recorded provider or size. The mapping destination is ``unknown`` for a missing or local provider and
+    ``remote`` otherwise, like ``mapping_for_override``.
+    """
+    if generation.provider_id is None or generation.dimensions is None:
+        raise ValueError("Previous generation has no recorded embedding provider")
+    provider = config.providers.get(generation.provider_id)
+    mapping = ModelMapping(
+        model=generation.model_id,
+        version=generation.model_version,
+        provider_id=generation.provider_id,
+        dimensions=generation.dimensions,
+        requested_dimensions=generation.requested_dimensions,
+        destination="unknown" if provider is None or provider.local else "remote",
+    )
+    old_config = ai_settings.derive_for_mapping(config, mapping)
+    destination = old_config.endpoint_destination_id
+    old_policy = policy.model_copy(
+        update={"permitted_destinations": frozenset({destination} if destination else set())}
+    )
+    return old_config, mapping, old_policy
 
 
 @dataclass(frozen=True)

@@ -13,6 +13,7 @@ import { useChatModelPicker } from './model-picker';
 import { useChatProviderReady } from './provider-gate';
 import { useChatAgentRuns } from './use-chat-agent-runs';
 import { useChatComposerState } from './use-chat-composer-state';
+import { useSourceMention, type SourceMention } from './chat-source-picker';
 import { useChatSend } from './use-chat-send';
 import { useChatStream } from './use-chat-stream';
 import { useChatWebSearch } from './use-chat-web-search';
@@ -74,6 +75,13 @@ export function useChatSessionData({ conversationId, mode }: ChatSessionOptions)
   const profileBlocked = composer.selectedProfileId !== 'assistant' || Boolean(pendingProfileRun);
   const attachmentsUnavailable = areAttachmentsUnavailable(profileBlocked, effectiveEditingMessageId, chatCtrl.context);
   const attachments = useChatAttachments(session.csrfToken, attachmentsUnavailable);
+  const { sourceMention, sourceTextareaRef } = useComposerSourceMention(
+    chatCtrl,
+    mode,
+    profileBlocked,
+    attachments.items.length,
+    effectiveEditingMessageId !== null,
+  );
   const busy = live.isPending || live.isStreaming;
   const queryClient = useQueryClient();
   const { refetch: refetchDetail } = detail;
@@ -99,20 +107,73 @@ export function useChatSessionData({ conversationId, mode }: ChatSessionOptions)
     profileBlocked,
     attachmentsUnavailable,
     busy,
-    /** True while files may be added (drop zone and attach controls share the rule). */
-    canAttachFiles: canAddFiles(busy, attachmentsUnavailable, attachments.full),
+    /** True while files may be added (drop zone, paste and attach controls share the rule). */
+    canAttachFiles: canAddFiles(busy, attachmentsUnavailable, attachments.full, sourceMention.chips.length > 0),
     // Plain Q&A (Assistant, no run pending) shows no agent or task chrome; only a specialist selection does.
     agentMode: mode === 'full' && profileBlocked,
     modelPicker: useChatModelPicker(),
     providerReady: useChatProviderReady(),
     webSearch: useChatWebSearch(mode, profileBlocked),
     attachments,
+    sourceMention,
+    sourceTextareaRef,
   };
 }
 
-/** Whether files may be added: not mid-turn, attachments available for this send, and below the per-message limit. */
-function canAddFiles(busy: boolean, unavailable: boolean, full: boolean): boolean {
-  return !busy && !unavailable && !full;
+/**
+ * The `@` source picker of the full composer. It is enabled only on the full Chat page, for the Assistant profile,
+ * outside selection and gadget contexts, with no attachments and outside edit mode. When it becomes disabled, the
+ * picker drops its chips (see `useSourceMention`), so a send can never carry a scope it cannot honour.
+ *
+ * @param chatCtrl - Chat controller that owns the draft and the view context.
+ * @param mode - Host surface; the picker is never enabled in the drawer.
+ * @param profileBlocked - True while a specialist profile is selected or a specialist retry is pending.
+ * @param attachmentCount - Attachments on the draft (any attachment disables the picker).
+ * @param editing - True while a previous message is being edited; edit sends reuse the original run's context.
+ * @returns The picker state and the textarea ref it needs to read the caret.
+ */
+function useComposerSourceMention(
+  chatCtrl: ReturnType<typeof useChatController>,
+  mode: 'drawer' | 'full',
+  profileBlocked: boolean,
+  attachmentCount: number,
+  editing: boolean,
+) {
+  const sourceTextareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const kind = chatCtrl.context?.kind;
+  const sourceMention = useSourceMention({
+    value: chatCtrl.draft,
+    setValue: chatCtrl.setDraft,
+    textareaRef: sourceTextareaRef,
+    enabled: mode === 'full' && !profileBlocked && kind !== 'selection' && kind !== 'gadget' && attachmentCount === 0 && !editing,
+    scopeKey: chatCtrl.activeConversationId,
+  });
+  return { sourceMention, sourceTextareaRef };
+}
+
+/**
+ * Send-side view of the picker: the chosen source ids and the clear command, or undefined when nothing is chosen.
+ *
+ * @param picker - The composer's source picker state.
+ * @returns The scope for the send hook, or undefined when no source is chosen.
+ */
+function sourceScopeOf(picker: SourceMention): { ids: string[]; clear: () => void } | undefined {
+  return picker.chips.length ? { ids: picker.chips.map((chip) => chip.id), clear: picker.clear } : undefined;
+}
+
+/**
+ * Whether files may be added: not mid-turn, attachments available for this send, below the per-message limit, and no
+ * `@` source chosen. A chosen source holds the turn to its scope, and attaching a file would disable the picker and
+ * silently drop the chips, so drop, paste and the attach control all share this block.
+ *
+ * @param busy - A turn is in flight.
+ * @param unavailable - Attachments cannot be used for this send.
+ * @param full - The per-message attachment limit is reached.
+ * @param hasSources - At least one `@` source chip is chosen for this turn.
+ * @returns True when a file may be attached now.
+ */
+export function canAddFiles(busy: boolean, unavailable: boolean, full: boolean, hasSources: boolean): boolean {
+  return !busy && !unavailable && !full && !hasSources;
 }
 
 /** Return type of {@link useChatSessionData}. */
@@ -300,21 +361,25 @@ export function useChatSessionCommands(
     attachments: d.attachments,
     setActiveAgentRunId,
     streamResponseRun,
+    sourceScope: sourceScopeOf(d.sourceMention),
   });
   const handleStop = useStopCommand(d);
   const activeResponseId = live.activeResponseId;
 
   const { resetConversation } = chatCtrl;
+  const { clear: clearSources } = d.sourceMention;
   /** Starts a clean new conversation thread: orphans in-flight sends, clears live output and per-send toggles. */
   const handleNewChat = React.useCallback(() => {
     refs.bumpSendGeneration();
     resetConversation();
+    // Chips belong to the thread they were chosen in; a new chat must start with none.
+    clearSources();
     setEditingMessageId(null);
     actions.clearOutput();
     actions.patch({ error: null, cancelled: false, inputRequest: null, isStreaming: false, isPending: false });
     resetToggles();
     resetShareChoice();
-  }, [resetConversation, refs, actions, setEditingMessageId, resetToggles, resetShareChoice]);
+  }, [resetConversation, refs, actions, setEditingMessageId, resetToggles, resetShareChoice, clearSources]);
 
   /** Answers the pending user-input request so the paused run resumes (no new message or run). */
   const handleSubmitInput = React.useCallback(

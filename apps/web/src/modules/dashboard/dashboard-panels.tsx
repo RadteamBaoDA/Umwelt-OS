@@ -117,12 +117,15 @@ export function LayoutNotices({
 
 /**
  * Dashed empty-state card. `variant="none"` is shown when the workspace has no dashboards; `"empty"` when the
- * dashboard (or selected group) has no gadgets. Actions are hidden from read-only administrators.
+ * dashboard (or selected group) has no gadgets. Actions are hidden from read-only administrators. While `presetsLocked` is
+ * true (unsaved layout edits) the preset buttons render disabled with the unsaved-changes tooltip, because applying a preset
+ * would drop the draft without a prompt.
  */
 export function DashboardEmptyState({
   variant,
   isAdminViewer,
   canEditLayout,
+  presetsLocked = false,
   onOpenPresets,
   onCreateDashboard,
   onStartEmpty,
@@ -130,6 +133,8 @@ export function DashboardEmptyState({
   variant: 'none' | 'empty';
   isAdminViewer: boolean;
   canEditLayout: boolean;
+  /** True while the layout has unsaved edits; disables the preset buttons. */
+  presetsLocked?: boolean;
   onOpenPresets: () => void;
   onCreateDashboard: () => void;
   onStartEmpty: () => void;
@@ -144,7 +149,13 @@ export function DashboardEmptyState({
       </div>
       {!isAdminViewer && none && (
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" onClick={onOpenPresets}>
+          <Button
+            type="button"
+            variant="outline"
+            disabled={presetsLocked}
+            title={presetsLocked ? t('dirtyWarning.title') : undefined}
+            onClick={onOpenPresets}
+          >
             <Sparkles className="size-4" aria-hidden="true" />
             {t('presets.label')}
           </Button>
@@ -159,7 +170,13 @@ export function DashboardEmptyState({
           <Button type="button" variant="outline" disabled={!canEditLayout} onClick={onStartEmpty}>
             {t('startEmpty')}
           </Button>
-          <Button type="button" className="font-semibold" onClick={onOpenPresets}>
+          <Button
+            type="button"
+            className="font-semibold"
+            disabled={presetsLocked}
+            title={presetsLocked ? t('dirtyWarning.title') : undefined}
+            onClick={onOpenPresets}
+          >
             {t('choosePreset')}
           </Button>
         </div>

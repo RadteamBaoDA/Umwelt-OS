@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.realtime import commit_with_replay, make_dashboard_change
 from core.workspaces.admission import actor_id as _actor
-from core.workspaces.schemas import Scope
+from core.workspaces.schemas import AccessFence, Scope
 from modules.connectors.public import metric_catalog, provider_metrics, source_data_shapes
 from modules.dashboard import gadgets, layouts
 from modules.dashboard._common import (
@@ -278,6 +278,7 @@ def _preview_preset_slot(
     return {
         "slot_id": slot.slot_id,
         "renderer": slot.renderer,
+        "label": slot.label or None,
         "source_ids": source_ids,
         "scope": slot_scope,
         "filters": slot_filters,
@@ -334,6 +335,56 @@ def _preview_layouts(
     return {"desktop": items(desktop), "mobile": items(mobile)}
 
 
+async def _resolve_preset(
+    session: AsyncSession,
+    preset_id: str,
+    payload: PresetPreviewRequest,
+    *,
+    scope: Scope,
+    multi_workspace_enabled: bool,
+) -> tuple[gadgets.DashboardPreset, dict[str, list[UUID]], list[UUID]]:
+    """Resolve a preset id and request into ``(preset, slot_sources, unplaced_source_ids)``.
+
+    Static presets come from the catalog with ``payload.slot_sources`` as the mapping; they reject
+    ``auto_source_ids`` and ``auto_slot_labels``. The ``auto`` preset is built per request from ``payload.auto_source_ids``:
+    states are read in batches of 32 via ``_source_states``, and the mapping comes from
+    ``gadgets.build_auto_preset``. Ids with no readable state, non-active sources and located-only sources are unplaced,
+    sorted by ``str`` so the fingerprint does not depend on input order. Raises ``ValueError`` for
+    mixed or missing inputs and for more than ``gadgets.MAX_AUTO_SLOTS`` gadgets; ``KeyError`` for an unknown static id.
+    """
+    if preset_id != gadgets.AUTO_PRESET_ID:
+        if payload.auto_source_ids:
+            raise ValueError("auto_source_ids is only accepted by the auto preset")
+        if payload.auto_slot_labels:
+            raise ValueError("auto_slot_labels is only accepted by the auto preset")
+        return gadgets.dashboard_preset(preset_id), dict(payload.slot_sources), []
+    if not payload.auto_source_ids:
+        raise ValueError("auto preset requires auto_source_ids")
+    if payload.slot_sources:
+        raise ValueError("auto preset does not accept slot_sources")
+    ids = payload.auto_source_ids
+    states: dict[UUID, Any] = {}
+    for offset in range(0, len(ids), 32):
+        states.update(
+            await _source_states(
+                session,
+                ids[offset : offset + 32],
+                scope=scope,
+                multi_workspace_enabled=multi_workspace_enabled,
+            )
+        )
+    known = [
+        gadgets.AutoSource(id=row.id, provider=row.provider, type=row.type, name=row.name)
+        for row in states.values()
+        if row.status == "active"
+    ]
+    plan = gadgets.build_auto_preset(known, payload.auto_slot_labels)
+    # Paused/archived/unreadable ids are unplaced: placing them would make apply fail source_changed.
+    placed = {source.id for source in known}
+    missing = [source_id for source_id in ids if source_id not in placed]
+    return plan.preset, plan.slot_sources, sorted([*missing, *plan.unplaced], key=str)
+
+
 async def preview_preset(
     session: AsyncSession,
     preset_id: str,
@@ -348,16 +399,19 @@ async def preview_preset(
     owner's active in-scope sources; the proposal is part of ``slots`` and thus of the fingerprint, and
     ``apply_preset`` recomputes it, so a changed source set yields ``preview_changed``. Live map slots
     (``gadgets.preset_slot_is_live``) bind no sources and are seeded with default live providers and
-    ``map_mode="live"`` filters instead.
+    ``map_mode="live"`` filters instead. The ``auto`` preset resolves its slots from ``auto_source_ids``
+    (see ``_resolve_preset``) and reports sources that fit no gadget in ``unplaced_source_ids``.
     """
     await _admit(session, scope=scope, multi_workspace_enabled=multi_workspace_enabled)
-    preset = gadgets.dashboard_preset(preset_id)
+    preset, explicit, unplaced = await _resolve_preset(
+        session, preset_id, payload, scope=scope, multi_workspace_enabled=multi_workspace_enabled
+    )
     preset_id = preset.id  # alias ids share the canonical slot keys and fingerprint
-    gadgets.validate_preset_slot_sources(preset_id, payload.slot_sources)
+    gadgets.validate_preset_slot_sources(preset, explicit)
     # Explicit payload choices stay authoritative; slots left without any get the best active sources proposed.
     active_kinds: tuple[tuple[UUID, str | None, str], ...] = ()
     if any(
-        not payload.slot_sources.get(slot.slot_id)
+        not explicit.get(slot.slot_id)
         and gadgets.renderer_descriptor(slot.renderer).source_mode != "none"
         and not gadgets.preset_slot_is_live(slot)
         for slot in preset.slots
@@ -369,7 +423,7 @@ async def preview_preset(
         slot.slot_id: []
         if gadgets.preset_slot_is_live(slot)
         else list(
-            payload.slot_sources.get(slot.slot_id)
+            explicit.get(slot.slot_id)
             or gadgets.propose_slot_sources(slot.renderer, active_kinds, providers=slot.providers)
         )
         for slot in preset.slots
@@ -410,6 +464,7 @@ async def preview_preset(
         "target_dashboard_id": payload.target_dashboard_id,
         "target_revision": target_revision,
         "layouts": _preview_layouts(preset, preset_id, slots),
+        "unplaced_source_ids": unplaced,
     }
     canonical = json.dumps(proposed, sort_keys=True, separators=(",", ":"), default=str).encode()
     return PresetPreviewRead.model_validate(
@@ -564,6 +619,40 @@ async def _place_applied_instances(
         )
 
 
+async def _lock_and_check_preset_sources(
+    session: AsyncSession,
+    preset: gadgets.DashboardPreset,
+    slot_sources: dict[str, list[UUID]],
+    *,
+    scope: Scope,
+    multi_workspace_enabled: bool,
+    access_fence: AccessFence,
+) -> None:
+    """Lock the explicit slot sources in UUID order, then apply each slot's datasource rule.
+
+    Locks come first so lifecycle is re-read under the lock before any renderer check. Every slot of
+    the resolved preset is checked, with an empty tuple for unmapped slots. Raises ``ValueError`` on a
+    datasource mismatch. Runs inside the caller's transaction and writes nothing.
+    """
+    await _lock_selected_sources(
+        session,
+        [source_id for values in slot_sources.values() for source_id in values],
+        require_active=True,
+        scope=scope,
+        multi_workspace_enabled=multi_workspace_enabled,
+        access_fence=access_fence,
+    )
+    # Slot sources must satisfy each slot renderer's datasource rule, like direct definition creation.
+    for slot in preset.slots:
+        await _validate_selected_sources(
+            session,
+            slot.renderer,
+            slot_sources.get(slot.slot_id, ()),
+            scope=scope,
+            multi_workspace_enabled=multi_workspace_enabled,
+        )
+
+
 async def apply_preset(
     session: AsyncSession,
     preset_id: str,
@@ -577,30 +666,27 @@ async def apply_preset(
     ``create`` makes a new dashboard; ``replace`` clears the target's groups and layouts first; ``append``
     keeps everything on the target and adds the preset as one independent panel
     (subject to the per-dashboard instance and group limits). Replace and append both check the revision.
+
+    The preset is resolved once via ``_resolve_preset`` (static or ``auto``); its slot mapping drives the
+    source locks, datasource checks and placement. Raises ``ValueError`` (422) for invalid inputs and
+    ``KeyError`` (404) for an unknown static preset.
     """
     fence = await _admit(
         session, scope=scope, multi_workspace_enabled=multi_workspace_enabled, lock=True
     )
     owner_id = _actor(scope)
     await _lock_owner_creation_quota(session, scope)
-    gadgets.dashboard_preset(preset_id)
-    await _lock_selected_sources(
+    preset, slot_sources, _unplaced = await _resolve_preset(
+        session, preset_id, payload, scope=scope, multi_workspace_enabled=multi_workspace_enabled
+    )
+    await _lock_and_check_preset_sources(
         session,
-        [source_id for values in payload.slot_sources.values() for source_id in values],
-        require_active=True,
+        preset,
+        slot_sources,
         scope=scope,
         multi_workspace_enabled=multi_workspace_enabled,
         access_fence=fence,
     )
-    # Slot sources must satisfy each slot renderer's datasource rule, like direct definition creation.
-    for slot in gadgets.dashboard_preset(preset_id).slots:
-        await _validate_selected_sources(
-            session,
-            slot.renderer,
-            payload.slot_sources.get(slot.slot_id, ()),
-            scope=scope,
-            multi_workspace_enabled=multi_workspace_enabled,
-        )
     target_dashboard_id = payload.target_dashboard_id
     if payload.mode in ("replace", "append"):
         # both modes require them
@@ -617,7 +703,10 @@ async def apply_preset(
             session,
             preset_id,
             PresetPreviewRequest(
-                slot_sources=payload.slot_sources, target_dashboard_id=target_dashboard_id
+                slot_sources=payload.slot_sources,
+                auto_source_ids=payload.auto_source_ids,
+                auto_slot_labels=payload.auto_slot_labels,
+                target_dashboard_id=target_dashboard_id,
             ),
             scope=scope,
             multi_workspace_enabled=multi_workspace_enabled,
@@ -634,7 +723,7 @@ async def apply_preset(
         sid
         for slot in current["slots"]
         for sid in slot["source_ids"]
-        if sid not in {x for values in payload.slot_sources.values() for x in values}
+        if sid not in {x for values in slot_sources.values() for x in values}
     ]
     if proposed_ids:
         await _lock_selected_sources(
@@ -692,14 +781,14 @@ async def apply_preset(
     group_position = max(group_positions, default=-1) + 1 if payload.mode == "append" else 0
     group = DashboardGroup(
         dashboard_id=dashboard.id,
-        name=current["name"],
+        name=payload.name or current["name"],
         position=group_position,
         is_overview=payload.mode != "append",
     )
     session.add(group)
     await session.flush()
     created_instances: list[tuple[GadgetInstance, GadgetDefinition, Any]] = []
-    preset_slots = gadgets.dashboard_preset(preset_id).slots
+    preset_slots = preset.slots
     for index, (slot, preset_slot) in enumerate(zip(current["slots"], preset_slots, strict=True)):
         descriptor = gadgets.renderer_descriptor(slot["renderer"])
         definition = GadgetDefinition(

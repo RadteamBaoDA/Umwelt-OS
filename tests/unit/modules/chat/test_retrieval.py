@@ -591,3 +591,135 @@ def _item_with_url(url: str) -> EvidenceItem:
 def test_evidence_source_line_tolerates_bad_urls(url: str, expected: str) -> None:
     """Malformed or over-long hosts drop the Source part instead of breaking prompt construction."""
     assert retrieval._evidence_source_line(_item_with_url(url)) == expected
+
+
+class TestRerankEgressLock:
+    """_RerankEgressLock.before_send must never leave a previous lock session open."""
+
+    @pytest.mark.asyncio
+    async def test_repeated_before_send_closes_previous_session(self) -> None:
+        """A second before_send (per attempt) closes the first lock session before opening another."""
+        first = MagicMock()
+        first.close = AsyncMock()
+        second = MagicMock()
+        second.close = AsyncMock()
+        factory = MagicMock(side_effect=[first, second])
+        ref = MagicMock(document_version_id=uuid4(), chunk_id=uuid4(), source_generation=1)
+        ref.local_only = False
+        lock = retrieval._RerankEgressLock(
+            factory,
+            MagicMock(),
+            MagicMock(),
+            SCOPE,
+            MagicMock(),
+            MagicMock(),
+            [ref],
+            {},
+        )
+        locked = AsyncMock(return_value=[ref])
+        with (
+            patch("modules.chat.retrieval.ensure_ai_config_unchanged", new=AsyncMock()),
+            patch(
+                "modules.chat.retrieval.documents_public.lock_chat_evidence_chunks",
+                new=locked,
+            ),
+        ):
+            await lock.before_send()
+            await lock.before_send()
+        first.close.assert_awaited_once()
+        assert lock._send_session is second
+        assert factory.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_rerank_failure_after_before_send_closes_the_lock_session() -> None:
+    """If the gateway raises after before_send opened the lock session, after_send still closes it."""
+    lock_session = MagicMock()
+    lock_session.close = AsyncMock()
+    session_factory = MagicMock(return_value=lock_session)
+    session = MagicMock()
+    session.commit = AsyncMock()
+
+    async def failing_rerank(**kwargs: object) -> object:
+        """Open the egress hold through before_send, then fail before any request is sent."""
+        await kwargs["before_send"]()  # type: ignore[operator]
+        raise ConnectionError("reranker unreachable")
+
+    gateway = MagicMock()
+    gateway.rerank = failing_rerank
+    config = MagicMock()
+    config.endpoint_policy_denied = False
+    config.defaults.resolve.return_value = MagicMock(model="m")
+    evidence = [
+        EvidenceItem(
+            source_id=uuid4(),
+            source_generation=1,
+            local_only=False,
+            document_id=uuid4(),
+            document_version_id=uuid4(),
+            version_number=1,
+            chunk_id=uuid4(),
+            content="x",
+            title="t",
+        )
+    ]
+    with (
+        patch.object(
+            retrieval.settings_public, "get_ai_execution_config", AsyncMock(return_value=config)
+        ),
+        patch.object(retrieval.settings_public, "derive_for_role", lambda c, _a: c),
+        patch.object(retrieval, "RequestPolicy", lambda **k: MagicMock()),
+        patch.object(retrieval, "may_send", lambda *a, **k: True),
+        patch.object(retrieval, "ModelGateway", lambda **k: gateway),
+        patch.object(retrieval, "ensure_ai_config_unchanged", new=AsyncMock()),
+        patch.object(
+            retrieval.documents_public,
+            "lock_chat_evidence_chunks",
+            new=AsyncMock(
+                return_value=[
+                    MagicMock(
+                        document_version_id=evidence[0].document_version_id,
+                        chunk_id=evidence[0].chunk_id,
+                        source_generation=1,
+                        local_only=False,
+                    )
+                ]
+            ),
+        ),
+    ):
+        _, status, _ = await _apply_configured_reranking(
+            session, session_factory, MagicMock(), MagicMock(), "q", evidence, SCOPE
+        )
+    assert status == "unavailable"
+    lock_session.close.assert_awaited()
+
+
+def test_evidence_source_line_shows_the_owner_local_time_unless_midnight() -> None:
+    """P2: the line carries ``HH:MM`` in the owner zone so "when" questions can use the time; midnight stays date-only."""
+    from datetime import UTC, datetime
+
+    item = _item_with_url("https://example.com/x")
+    item.published_at = datetime(2026, 11, 23, 3, 30, tzinfo=UTC)
+    assert (
+        retrieval._evidence_source_line(item, "Asia/Ho_Chi_Minh")
+        == "Document: T | Published: 2026-11-23 10:30 | Source: example.com"
+    )
+    item.published_at = datetime(2026, 11, 23, 17, 0, tzinfo=UTC)
+    assert (
+        retrieval._evidence_source_line(item, "Asia/Ho_Chi_Minh")
+        == "Document: T | Published: 2026-11-24 | Source: example.com"
+    )
+    assert retrieval._evidence_source_line(item).startswith(
+        "Document: T | Published: 2026-11-23 17:00"
+    )
+
+
+def test_grounded_context_says_evidence_is_a_sample_not_a_total() -> None:
+    """P4: the prompt tells the model that retrieved evidence is a sample and points counts at aggregation."""
+    context = AnswerContext(query="how many", evidence=[_item_with_url("https://example.com/x")])
+    text = retrieval.format_grounded_context(context)
+    assert (
+        "Retrieved evidence is a top-ranked sample, not a complete set; for counts or totals use "
+        "query_collected_data aggregation, and for highest/lowest/most/top-N questions use "
+        "query_collected_data rank_by over the full data before answering." in text
+    )

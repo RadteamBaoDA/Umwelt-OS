@@ -1,15 +1,14 @@
-"""HNSW activation builds its index CONCURRENTLY outside the activating transaction."""
+"""HNSW build is CONCURRENT and runs after the heavy slot is released; activation only flips status."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any, Self
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
-from core.errors import ConflictError
 from modules.search import indexing
 from tests.unit.split_patching import patch_split
 
@@ -75,6 +74,62 @@ async def test_statements_are_concurrent_idempotent_and_partial() -> None:
         indexing.vector_index_statements(generation_id, indexing.MAX_VECTOR_DIMENSIONS + 1)
 
 
+def _create_sql(generation_id: UUID, dimensions: int) -> str:
+    """Return only the CREATE statement for one generation at the given size."""
+    return indexing.vector_index_statements(generation_id, dimensions)[1]
+
+
+async def test_statements_use_vector_tier_up_to_2000() -> None:
+    """Sizes up to 2000 keep the exact pre-tier DDL so existing indexes stay valid by name."""
+    generation_id = uuid4()
+    name = indexing.vector_index_name(generation_id)
+    assert _create_sql(generation_id, 2000) == (
+        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON search_index_items "
+        "USING hnsw ((embedding::vector(2000)) vector_cosine_ops) "
+        f"WHERE generation_id = '{generation_id}' AND status = 'succeeded'"
+    )
+
+
+async def test_statements_use_halfvec_tier_from_2001_to_4000() -> None:
+    generation_id = uuid4()
+    for dimensions in (2001, 3072, 4000):
+        create = _create_sql(generation_id, dimensions)
+        assert f"((embedding::halfvec({dimensions})) halfvec_cosine_ops)" in create
+        assert f"generation_id = '{generation_id}' AND status = 'succeeded'" in create
+
+
+async def test_statements_use_bit_tier_above_4000() -> None:
+    generation_id = uuid4()
+    create = _create_sql(generation_id, 4096)
+    assert "USING hnsw ((binary_quantize(embedding)::bit(4096)) bit_hamming_ops)" in create
+    assert f"WHERE generation_id = '{generation_id}' AND status = 'succeeded'" in create
+
+
+@pytest.mark.parametrize(
+    ("dimensions", "tier"),
+    [
+        (1, "vector"),
+        (2000, "vector"),
+        (2001, "halfvec"),
+        (4000, "halfvec"),
+        (4001, "bit"),
+        (4096, "bit"),
+    ],
+)
+async def test_vector_tier_boundaries(dimensions: int, tier: str) -> None:
+    assert indexing.vector_tier(dimensions) == tier
+
+
+@pytest.mark.parametrize("dimensions", [0, -1, indexing.MAX_VECTOR_DIMENSIONS + 1])
+async def test_vector_tier_rejects_out_of_range(dimensions: int) -> None:
+    with pytest.raises(ValueError, match="Invalid generation dimensions"):
+        indexing.vector_tier(dimensions)
+
+
+async def test_max_vector_dimensions_is_4096() -> None:
+    assert indexing.MAX_VECTOR_DIMENSIONS == 4096
+
+
 async def test_build_runs_on_autocommit_with_timeouts_lifted_and_reset() -> None:
     log: list[str] = []
     generation_id = uuid4()
@@ -126,26 +181,33 @@ _ENGINE = create_async_engine(
 )  # never connects; type is what matters
 
 
-class _Session:
-    """Session fake: records commit/rollback order and answers the re-lock selects from a script."""
+class _FinalizeSession:
+    """Session fake for finalize: the prune DELETE is a no-op and the failed-item count is zero."""
 
-    def __init__(self, log: list[str], generation: Any, unfinished: int = 0) -> None:
-        self.log, self.generation, self.unfinished = log, generation, unfinished
+    def __init__(self) -> None:
         self.bind = _ENGINE
 
-    async def commit(self) -> None:
-        self.log.append("commit")
+    async def execute(self, statement: Any, params: Any = None) -> None:
+        return None
 
-    async def rollback(self) -> None:
-        self.log.append("rollback")
+    async def scalar(self, statement: Any) -> int:
+        return 0
 
-    async def scalar(self, statement: Any) -> Any:
-        sql = str(statement)
-        if "count(" in sql:
-            self.log.append("count-unfinished")
-            return self.unfinished
-        self.log.append("lock-generation")
-        return self.generation
+
+class _EngineSession:
+    """Worker session factory product: an async context manager whose ``bind`` is an AsyncEngine."""
+
+    bind = _ENGINE
+    status: str | None = "running"  # what the generation-status lookup returns (None: row missing)
+
+    async def execute(self, *_a: Any, **_k: Any) -> Any:
+        return SimpleNamespace(scalar_one_or_none=lambda: type(self).status)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
 
 
 def _ctx(generation_id: Any) -> Any:
@@ -158,86 +220,223 @@ def _ctx(generation_id: Any) -> Any:
     )
 
 
-async def test_commit_precedes_build_and_relock_follows(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_finalize_without_a_valid_index_defers_the_build_and_stays_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(a) No valid index yet: commit the prune, keep the generation running, hand dimensions back."""
     log: list[str] = []
-    generation = SimpleNamespace(id=uuid4(), status="running", dimensions=3)
-    ctx = _ctx(generation.id)
+    generation = SimpleNamespace(id=uuid4(), status="running", dimensions=3, error_code=None)
 
-    async def build(engine: Any, generation_id: Any, dimensions: int) -> None:
-        log.append(f"build:{type(engine).__name__}:{dimensions}")
+    async def not_valid(*_a: Any, **_k: Any) -> bool:
+        return False
 
-    async def admit(session: Any, **kwargs: Any) -> str:
-        log.append(f"admit:lock={kwargs['lock']}:expected={kwargs['expected']}")
-        return "NEW-FENCE"
+    async def commit(*_a: Any, **_k: Any) -> None:
+        log.append("commit")
 
+    async def activate(*_a: Any, **_k: Any) -> None:
+        log.append("activate")
+
+    patch_split(monkeypatch, "modules.search.indexing", "vector_index_is_valid", not_valid)
+    patch_split(monkeypatch, "modules.search.indexing", "_commit_index_change", commit)
+    patch_split(monkeypatch, "modules.search.indexing", "activate_generation", activate)
+    result = await indexing._finalize_exhausted_generation(
+        _FinalizeSession(),  # type: ignore[arg-type]
+        _ctx(generation.id),  # type: ignore[arg-type]
+        generation,  # type: ignore[arg-type]
+        None,
+        "FENCE",  # type: ignore[arg-type]
+    )
+    assert result == 3
+    assert generation.status == "running" and log == ["commit"]
+
+
+async def test_finalize_with_a_valid_index_activates_in_the_same_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(b) A valid index already exists (built after an earlier slot release): activate now, build nothing."""
+    log: list[str] = []
+    generation = SimpleNamespace(id=uuid4(), status="running", dimensions=3, error_code=None)
+
+    async def valid(*_a: Any, **_k: Any) -> bool:
+        return True
+
+    async def commit(*_a: Any, **_k: Any) -> None:
+        log.append("commit")
+
+    async def activate(*_a: Any, **_k: Any) -> None:
+        log.append("activate")
+
+    async def build(*_a: Any) -> None:
+        log.append("build")
+
+    patch_split(monkeypatch, "modules.search.indexing", "vector_index_is_valid", valid)
+    patch_split(monkeypatch, "modules.search.indexing", "_commit_index_change", commit)
+    patch_split(monkeypatch, "modules.search.indexing", "activate_generation", activate)
     patch_split(monkeypatch, "modules.search.indexing", "build_vector_index_concurrently", build)
-    patch_split(monkeypatch, "modules.search.indexing", "_admit", admit)
-    session = _Session(log, generation)
+    result = await indexing._finalize_exhausted_generation(
+        _FinalizeSession(),  # type: ignore[arg-type]
+        _ctx(generation.id),  # type: ignore[arg-type]
+        generation,  # type: ignore[arg-type]
+        None,
+        "FENCE",  # type: ignore[arg-type]
+    )
+    assert result is None
+    assert log == ["activate", "commit"]
 
-    result = await indexing._build_index_outside_transaction(session, ctx, generation)  # type: ignore[arg-type]
 
-    assert result == (generation, "NEW-FENCE")
-    # The activating transaction is committed before the concurrent build; the access-fence then the
-    # generation row are locked again afterwards (same order as a claim).
-    assert log == [
-        "commit",
-        "build:AsyncEngine:3",
-        "admit:lock=True:expected=FENCE",
-        "lock-generation",
-        "count-unfinished",
+class _Queue:
+    """arq-style redis double: duplicate job ids return None, failures can be injected."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        self.fail, self.seen = fail, set()
+
+    async def enqueue_job(self, *args: Any, **kwargs: Any) -> object | None:
+        self.calls.append((args, kwargs))
+        if self.fail:
+            raise ConnectionError("redis down")
+        job_id = kwargs["_job_id"]
+        if job_id in self.seen:
+            return None
+        self.seen.add(job_id)
+        return object()
+
+
+async def test_pass_enqueues_one_deduplicated_build_job_per_generation_and_never_builds_inline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """(c) The cron pass only enqueues: one job per generation under a dedupe id, no inline build."""
+    first, second = uuid4(), uuid4()
+    log: list[str] = []
+
+    async def inner(_ctx: Any, builds: list[tuple[UUID, int]]) -> int:
+        builds.extend([(first, 3), (second, 4)])
+        return 0
+
+    async def build(*_a: Any) -> None:
+        log.append("build")
+
+    patch_split(monkeypatch, "modules.search.indexing", "_index_pending_chunks_in_slot", inner)
+    patch_split(monkeypatch, "modules.search.indexing", "build_vector_index_concurrently", build)
+    queue = _Queue()
+    ctx: dict[str, object] = {"session_factory": _EngineSession, "redis": queue}
+    assert await indexing.index_pending_chunks(ctx) == 0  # type: ignore[arg-type]
+    assert log == []
+    assert [(c[0], c[1]["_job_id"], c[1]["_queue_name"]) for c in queue.calls] == [
+        (
+            ("build_search_vector_index", str(first), 3),
+            f"search-hnsw-build:{first}",
+            indexing.SEARCH_BUILD_QUEUE,
+        ),
+        (
+            ("build_search_vector_index", str(second), 4),
+            f"search-hnsw-build:{second}",
+            indexing.SEARCH_BUILD_QUEUE,
+        ),
     ]
+    # A second tick while the first job is queued/running re-enqueues under the same id: arq says None.
+    assert await indexing.index_pending_chunks(ctx) == 0  # type: ignore[arg-type]
+    assert len(queue.calls) == 4 and queue.seen == {
+        f"search-hnsw-build:{first}",
+        f"search-hnsw-build:{second}",
+    }
 
 
-@pytest.mark.parametrize(
-    ("status", "dimensions", "unfinished"),
-    [("cancelled", 3, 0), ("running", 4, 0), ("running", 3, 2)],
-)
-async def test_state_change_during_build_rolls_back_without_activating(
-    monkeypatch: pytest.MonkeyPatch,
-    status: str,
-    dimensions: int,
-    unfinished: int,
+async def test_enqueue_failure_is_logged_not_raised(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    log: list[str] = []
-    generation = SimpleNamespace(id=uuid4(), status="running", dimensions=3)
-    changed = SimpleNamespace(id=generation.id, status=status, dimensions=dimensions)
+    """(c2) A failing enqueue must not fail the pass: the generation stays running, next tick retries."""
+    generation_id = uuid4()
 
-    async def build(*_a: Any) -> None:
-        return None
+    async def inner(_ctx: Any, builds: list[tuple[UUID, int]]) -> int:
+        builds.append((generation_id, 3))
+        return 5
 
-    async def admit(*_a: Any, **_k: Any) -> str:
-        return "F"
-
-    patch_split(monkeypatch, "modules.search.indexing", "build_vector_index_concurrently", build)
-    patch_split(monkeypatch, "modules.search.indexing", "_admit", admit)
-    session = _Session(log, changed, unfinished)
-    assert (
-        await indexing._build_index_outside_transaction(session, _ctx(generation.id), generation)
-        is None
-    )  # type: ignore[arg-type]
-    assert log[-1] == "rollback"
+    patch_split(monkeypatch, "modules.search.indexing", "_index_pending_chunks_in_slot", inner)
+    ctx: dict[str, object] = {"session_factory": _EngineSession, "redis": _Queue(fail=True)}
+    with caplog.at_level("WARNING", logger="modules.search.indexing"):
+        assert await indexing.index_pending_chunks(ctx) == 5  # type: ignore[arg-type]
+    assert any(str(generation_id) in r.getMessage() for r in caplog.records)
 
 
-async def test_denied_admission_after_build_rolls_back_and_skips(
+async def test_pass_without_a_pending_build_enqueues_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """(d) No generation finalized to a deferred build: nothing is enqueued."""
+
+    async def inner(_ctx: Any, builds: list[tuple[UUID, int]]) -> int:
+        return 2
+
+    patch_split(monkeypatch, "modules.search.indexing", "_index_pending_chunks_in_slot", inner)
+    queue = _Queue()
+    ctx: dict[str, object] = {"session_factory": _EngineSession, "redis": queue}
+    assert await indexing.index_pending_chunks(ctx) == 2  # type: ignore[arg-type]
+    assert queue.calls == []
+
+
+async def test_build_job_builds_then_wakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """(e1) The job builds on the session's engine, then wakes the poller so the next pass activates."""
+    generation_id = uuid4()
     log: list[str] = []
-    generation = SimpleNamespace(id=uuid4(), status="running", dimensions=3)
 
-    async def build(*_a: Any) -> None:
-        return None
+    async def build(_engine: Any, gid: UUID, dimensions: int) -> None:
+        log.append(f"build:{gid == generation_id}:{dimensions}")
 
-    async def admit(*_a: Any, **_k: Any) -> str:
-        raise ConflictError(detail="Workspace access changed")
+    async def wake(_redis: Any, name: str, **_k: Any) -> bool:
+        log.append(f"wake:{name}")
+        return True
 
     patch_split(monkeypatch, "modules.search.indexing", "build_vector_index_concurrently", build)
-    patch_split(monkeypatch, "modules.search.indexing", "_admit", admit)
-    session = _Session(log, generation)
-    assert (
-        await indexing._build_index_outside_transaction(session, _ctx(generation.id), generation)
-        is None
+    patch_split(monkeypatch, "modules.search.indexing", "wake", wake)
+    ctx: dict[str, object] = {"session_factory": _EngineSession, "redis": object()}
+    await indexing.build_search_vector_index(ctx, str(generation_id), 3)  # type: ignore[arg-type]
+    assert log == ["build:True:3", "wake:index_pending_chunks"]
+
+
+@pytest.mark.parametrize("status", [None, "queued", "active", "failed", "retired"])
+async def test_build_job_skips_a_missing_or_non_running_generation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, status: str | None
+) -> None:
+    """(e3) A generation deleted/superseded while the job queued is not built, woken or retried."""
+    generation_id = uuid4()
+    log: list[str] = []
+
+    async def build(*_a: Any) -> None:
+        log.append("build")
+
+    async def wake(*_a: Any, **_k: Any) -> bool:
+        log.append("wake")
+        return True
+
+    class _Session(_EngineSession):
+        pass
+
+    _Session.status = status
+    patch_split(monkeypatch, "modules.search.indexing", "build_vector_index_concurrently", build)
+    patch_split(monkeypatch, "modules.search.indexing", "wake", wake)
+    ctx: dict[str, object] = {"session_factory": _Session, "redis": object()}
+    with caplog.at_level("INFO", logger="modules.search.indexing"):
+        await indexing.build_search_vector_index(ctx, str(generation_id), 3)  # type: ignore[arg-type]
+    assert log == []
+    assert any(str(generation_id) in r.getMessage() for r in caplog.records)
+
+
+async def test_activate_generation_accepts_4096_dimensions() -> None:
+    class _Active:
+        async def scalar(self, _statement: Any) -> Any:
+            return None
+
+        async def execute(self, _statement: Any) -> None:
+            return None
+
+        async def flush(self) -> None:
+            return None
+
+    generation = SimpleNamespace(id=uuid4(), dimensions=4096, status="running", error_code=None)
+    await indexing.activate_generation(
+        _Active(), generation, scope=SimpleNamespace(workspace_id=uuid4())
     )  # type: ignore[arg-type]
-    assert log == ["commit", "rollback"]
+    assert generation.status == "active"
 
 
 async def test_activate_generation_no_longer_creates_an_index_in_the_transaction() -> None:
@@ -303,3 +502,29 @@ async def test_reset_failure_does_not_mask_the_build_error() -> None:
 
 async def _noop() -> None:
     return None
+
+
+async def test_failed_build_job_logs_the_generation_and_propagates_without_waking(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """(e) A build that raises (incl. cancellation/timeout) leaves the generation running: it must be
+    logged with its id, the error must propagate (arq retry), and the poller must not be woken."""
+    generation_id = uuid4()
+    log: list[str] = []
+
+    async def build(*_a: Any) -> None:
+        raise TimeoutError("statement timeout")
+
+    async def wake(*_a: Any, **_k: Any) -> bool:
+        log.append("wake")
+        return True
+
+    patch_split(monkeypatch, "modules.search.indexing", "build_vector_index_concurrently", build)
+    patch_split(monkeypatch, "modules.search.indexing", "wake", wake)
+    ctx: dict[str, object] = {"session_factory": _EngineSession, "redis": object()}
+    with caplog.at_level("WARNING", logger="modules.search.indexing"):
+        with pytest.raises(TimeoutError, match="statement timeout"):
+            await indexing.build_search_vector_index(ctx, str(generation_id), 3)  # type: ignore[arg-type]
+    assert log == []
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert any(str(generation_id) in r.getMessage() for r in warnings)

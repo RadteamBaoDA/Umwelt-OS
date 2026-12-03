@@ -197,7 +197,11 @@ async def _load_turn_inputs(session: AsyncSession, c: _RunCtx, claimed: _Claimed
     answer_request = AnswerContextRequest(
         query=user_prompt,
         source_scope=req_params.get("source_scope", []),
-        source_scope_enforced=task_thread or is_gadget_turn(req_params),
+        # A server-written source_scope list is a hard allow-list (matches turn_source_scope), even
+        # when empty; only anchored/plain turns omit the key and stay workspace-wide.
+        source_scope_enforced=task_thread
+        or is_gadget_turn(req_params)
+        or isinstance(req_params.get("source_scope"), list),
         entity_ids=req_params.get("entity_ids", []),
         date_context=req_params.get("date_context"),
         timezone=req_params.get("timezone"),
@@ -295,9 +299,17 @@ async def _retrieve_with_web(
     Follow-up turns retrieve with a names-keeping rewrite of the prompt (skipped for selected-only turns and
     for conversations with a model override); the retrieval step is published before it and a Stop that
     arrived during it ends the run before retrieval starts. The web search makes its own name-free rewrite.
+    The web search is skipped only for a picker (``@``) source scope, marked server-side by
+    ``source_scope_origin == "picker"``; gadget and task-thread scopes keep the opt-in.
     """
     web_opt_in = turn.req_params.get(WEB_SEARCH_KEY)
-    web_requested = isinstance(web_opt_in, dict) and web_opt_in.get("requested") is True
+    # A picker turn is the owner's explicit source choice; web results would answer from outside it, so
+    # the opt-in is ignored there. The marker is written by the server only (never a client key).
+    web_requested = (
+        isinstance(web_opt_in, dict)
+        and web_opt_in.get("requested") is True
+        and turn.req_params.get("source_scope_origin") != "picker"
+    )
     if web_requested:
         await _publish_status(c, "web_search", "running")
     # Progress first: the rewrite can take seconds and the step list should already show retrieval.
@@ -709,7 +721,9 @@ def _compose_system_text(
 
 _FOLLOWUP_DATA_NOTE = (
     " For follow-up questions about collected data, query again: numbers in earlier answers may be outdated "
-    "or incomplete."
+    "or incomplete. If a question filters on or asks for a numeric value (score, magnitude, views, price, "
+    "count) that the retrieved passages do not state, call the query tool before answering; never answer "
+    "not-found from passages alone."
 )
 
 
@@ -741,17 +755,20 @@ def _metric_catalog_hint(providers: Sequence[str]) -> str:
     ]
 
 
-def _provider_hint(providers: Sequence[str]) -> str:
+def _provider_hint(providers: Sequence[str], overflow: int = 0) -> str:
     """Prompt sentence naming exact provider ids, the text_query limits and the query-round budget (pure).
 
     The round and per-round call counts come from ``MAX_DATA_QUERY_ROUNDS`` and ``MAX_SKILL_CALLS_PER_ROUND``
     so the prompt cannot drift from the enforced limits. Appends the metric catalog hint
-    (:func:`_metric_catalog_hint`). Empty when no provider is in scope.
+    (:func:`_metric_catalog_hint`). Empty when no provider is in scope. ``overflow`` is the count of in-scope
+    providers cut from ``providers`` by the hint cap; when positive the sentence says more exist and that
+    omitting the ``providers`` filter searches all of them.
     """
     if not providers:
         return ""
+    more = f"…and {overflow} more; omit providers to search all. " if overflow > 0 else ""
     return (
-        f" Active providers: {', '.join(providers)}. Filter with providers=[...] using these exact ids; "
+        f" Active providers: {', '.join(providers)}. {more}Filter with providers=[...] using these exact ids; "
         "text_query matches headline/body text only, not provider or topic names. "
         f"You have at most {MAX_DATA_QUERY_ROUNDS} rounds that query collected data and at most "
         f"{MAX_SKILL_CALLS_PER_ROUND} tool calls per round (extra calls get no data): "
@@ -783,10 +800,12 @@ def _gadget_note(
     db_query_on: bool,
     providers: Sequence[str] = (),
     sql_on: bool = True,
+    overflow: int = 0,
 ) -> str:
     """Prompt note about the Dashboard gadget scope or the enabled database query tool (pure).
 
-    ``providers`` are the in-scope provider ids appended to the tool note so round 1 can use exact ids.
+    ``providers`` are the in-scope provider ids appended to the tool note so round 1 can use exact ids;
+    ``overflow`` is how many in-scope providers the cap left out (see :func:`_provider_hint`).
     ``sql_on`` False drops the ``mode='sql'`` advice (the reader DSN is not configured). Both tool-note
     variants end with the follow-up rule: earlier answers about collected data may be stale, so re-query.
     """
@@ -801,7 +820,7 @@ def _gadget_note(
             f"(renderer={str(gadget_meta.get('renderer') or '')[:64]!r}, scope={_bounded_scope_json(gadget_meta.get('scope'))}). "
             f"Call `{TOOL_QUERY_COLLECTED_DATA}` when you need current or historical observations/records "
             f"from the gadget's bound data sources."
-            + _provider_hint(providers)
+            + _provider_hint(providers, overflow)
             + _FOLLOWUP_DATA_NOTE
         )
     if db_query_on:
@@ -814,7 +833,7 @@ def _gadget_note(
                 else "Use `mode='structured'` for filters/aggregations, and cite each row you use by its `citation` marker "
             )
             + "(a null url does not make a row uncitable)."
-            + _provider_hint(providers)
+            + _provider_hint(providers, overflow)
             + _FOLLOWUP_DATA_NOTE
         )
     return ""
@@ -853,10 +872,11 @@ async def _db_query_providers(
     c: _RunCtx,
     local_only_turn: bool,
     req_params: dict[str, Any] | None = None,
-) -> list[str]:
-    """In-scope provider ids for the prompt hint; a failed lookup yields none (the hint is optional).
+) -> tuple[list[str], int]:
+    """In-scope provider ids for the prompt hint and the count cut by its cap; a failed lookup yields none.
 
-    Scoped by the turn's ``source_scope`` (same fail-closed rule the tool itself applies).
+    Returns ``(ids, overflow)`` from :func:`active_collected_providers`. Scoped by the turn's
+    ``source_scope`` (same fail-closed rule the tool itself applies).
     """
     try:
         return await active_collected_providers(
@@ -867,7 +887,7 @@ async def _db_query_providers(
         )
     except Exception as exc:  # noqa: BLE001  # boundary: a prompt hint must never fail the turn
         logger.warning("Provider lookup failed for run %s (%s)", c.response_id, type(exc).__name__)
-        return []
+        return [], 0
 
 
 def _task_draft_offered(turn: _TurnInputs) -> bool:
@@ -908,10 +928,10 @@ async def _build_model_setup(c: _RunCtx, claimed: _ClaimedRun, turn: _TurnInputs
         )
         # No user switch: the tool is offered whenever there is collected data to query (or on the gadget path).
         db_query_on = await _db_query_granted(session, c, turn, local_only_turn)
-        db_providers = (
+        db_providers, db_overflow = (
             await _db_query_providers(session, c, local_only_turn, turn.req_params)
             if db_query_on
-            else []
+            else ([], 0)
         )
         db_sql_on = sql_mode_available()
         task_draft_on = _task_draft_offered(turn)
@@ -929,7 +949,7 @@ async def _build_model_setup(c: _RunCtx, claimed: _ClaimedRun, turn: _TurnInputs
         )
     ui_system_text = (
         system_text
-        + _gadget_note(turn.req_params, db_query_on, db_providers, db_sql_on)
+        + _gadget_note(turn.req_params, db_query_on, db_providers, db_sql_on, overflow=db_overflow)
         + "\n\n"
         + build_generative_ui_system_prompt(
             locale=ui_locale,

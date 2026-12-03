@@ -1,4 +1,119 @@
 <!-- scheduled-tasks-phase1-status:start -->
+## 2026-12-01 - Bulk add datasources and gadgets with templates, branch feature/bulk-add-templates
+
+Spec `docs/superpowers/specs/2026-12-01-bulk-add-templates-design.md`, plan `docs/superpowers/plans/2026-12-01-bulk-add-templates.md`. Starter wizard gains a template picker (12 keyless code-defined templates, new Security/Hazards/World/Science/Markets), free pick of keyless built-ins, and one shared-settings block (interval clamped to provider floor, max items, keywords, max age, graph/RAG for built-ins). Existing sources are skipped (no enable call; paused stay paused and are left out of gadgets); enables run sequentially. Backend `auto` preset (`auto_source_ids`, max 64) groups sources by (renderer, primary shape), one gadget per measurement source, chunked at max_sources, max 16 slots, unplaced ids reported; reuses fingerprinted preview → apply (create/append). Gadget step previews, shows warnings, applies, re-previews on drift, disables Apply on cap 409s, and switches to a new dashboard. Evidence: dashboard pytest 315 passed; web vitest (sources + dashboard) 862 passed; tsc, eslint, ruff, mypy clean. Not run: browser check against the live dev app (enabling sources triggers live provider fetches; needs owner approval), Playwright, Docker.
+
+## 2026-11-27 - Big real-data eval set, embedding sizes up to 4096, branch enhance/chat-datasource
+
+Eval set (snapshot `data/chat-eval-real/20261125T100512Z`, git-ignored): 386 questions = drafter matrix (every source x fitting category, new `ranking` category, 18 multi-source, 15 empty) plus 45 hand-authored edge cases (follow-up history, pinned source, VN day boundary, no-diacritic typos, mixed en/vi, unanswerable, unit wording, top-N). 30% held out by `sha1(id) % 10 < 3`; reports carry `by_split`. Every gold comes from SQL on the frozen DB.
+
+Results (embedding qwen/qwen3-embedding-8b at 4096 dims, bit tier):
+- hybrid `runs/report-20261127T083901Z.json`: 379/386 (98.2%); dev 267/273, holdout 112/113; scope leaks 0; no key values in report or log.
+- tool `runs/report-20261126T222008Z.json`: 371/386, measured before the last two fix rounds.
+- The 7 hybrid misses look like model variance (unasked date filters, derived figures, wrong SQL grouping); they are not SQL-verified.
+
+Product changes: chat grounding (identifier/ID skips, tool-arg dates, row sum/mean, bounded domain regex), `rank_by`/`rank_order` with observation-value fallback when no record text carries the label, allowlisted one-line SQL errors with column hints, tool description notes (600-char `content_excerpt`, no unasked date range).
+
+Embedding sizes: `ModelMapping.requested_dimensions` (Matryoshka `dimensions`); probe offers verified reduced sizes; HNSW tiers `vector` <= 2000, `halfvec` 2001-4000, `bit` (Hamming on `binary_quantize`, 2000 candidates, exact cosine rerank) 4001-4096; Settings size picker with re-index confirm; previous active generation keeps serving while a new one builds (migration 0030); generation identity hashes only the embedding space. Deploy needs one full re-index (docs/operations.md). Security review lows L1-L4 handled in 647d5579.
+
+Verified: unit suites for chat/search/agents/gateway; Settings Vitest 95/95; EXPLAIN on pgvector 0.8.6 with 3000-dim rows uses the `halfvec` HNSW index; the bit-tier query is index-servable and, with `hnsw.iterative_scan = relaxed_order`, returns the full 2000 candidates (the planner picks a seq scan on a 12k-row table). Not done: browser check of the Settings picker (needs a provider that honours `dimensions`), tool-leg rerun.
+
+## 2026-11-24 (evening) - Real-data chat eval pipeline, branch enhance/chat-datasource
+
+The owner chose to collect 7 days of public-source data, keyless providers only. The pipeline:
+- `scripts/eval-collect.ps1` runs a persistent, isolated compose project `umwelt-evalcollect` on ports 43300, 48000 and 45432, with random credential keys kept in the git-ignored `.env.eval-collect`. Tasks: `up`, `bootstrap`, `status`, `snapshot`, `down`, `destroy`.
+- `tests/e2e/eval-collect-bootstrap.spec.ts` enables the sources.
+- `snapshot` runs `pg_dump -Fc`, written under the git-ignored `data/chat-eval-real/<ts>/`:
+  - Data is excluded for every credential, OAuth, token-hash and MCP table.
+  - It refuses to run while `ai_settings` holds any ciphertext.
+  - It checks the dump's table of contents after writing.
+- `snapshot_meta.py` writes the anchor time and the sources.
+- `draft_real.py` has an LLM draft questions over sampled rows. Rows are shown to the LLM as aliases R1…Rn, because the router redacts digit runs. Validators check gold keys and figures, allowing aggregates, and enforce the opposite language for cross-lingual items. The output is `questions.csv` for owner review.
+- `dev.ps1 test -EvalSnapshot <dir>` restores the dump into the disposable test stack. `CHAT_EVAL_DATASET=real` loads the accepted cases, freezes the prompt clock at the anchor, opts the restored sources into RAG indexing and runs both legs.
+
+Commits: `cb7ee24e`, `48f3e93d`, `4708e63b`, `3105df68`, `0144e325`, `293cdd77`, `34cfc25d`, `d1824e8e`, `4a41ce11`, `ba70b455`.
+
+Collection started 2026-11-24 about 12:00Z with 53 sources; one test fetch failed at bootstrap (gdelt rate limit), but the source is active. It runs until about 2026-12-01 12:00Z, and the host must stay on.
+
+The end-to-end dry run passed: `report-20261124T125052Z.json`, dataset real, 2971 chunks indexed, rerank applied, 6/6 completed. The dry-run snapshot has been deleted.
+
+Product finding: the web UI creates built-in, wizard and starter-pack sources with `rag_index_enabled=false`, and the owner opts in per source. So hybrid (semantic) search never covers collected data by default; chat reaches it only through `query_collected_data`. Owner decision pending on the default.
+
+Runbook after 7 days:
+1. `./scripts/eval-collect.ps1 -Task snapshot`
+2. `uv run python -m tests.integration.chat_eval.draft_real data/chat-eval-real/<ts> --n 150`
+3. The owner reviews `questions.csv`, setting `decision` to accept or drop.
+4. Run with `INTEGRATION=1 CHAT_REAL_EVAL=1 CHAT_EVAL_RERANK_RPM=9`: `./scripts/dev.ps1 test -PytestTarget tests/integration/test_chat_real_model_eval.py -EvalSnapshot data/chat-eval-real/<ts>`
+
+## 2026-11-24 (later) - Eval follow-ups, `@` source picker, dedicated HNSW build worker, branch enhance/chat-datasource
+
+Work done:
+- **`@` source picker in the full chat composer** (`8abfbeec`, `43b9f73e`, `be5ae3d7`, `3312f9a2`, `a6feb6af`):
+  - Lists sources with data through `GET /api/v1/gadget-sources`, filtered in the client, up to 100.
+  - The client sends `context.sourceIds`. The server validates them: UUID, workspace, active or paused, not `local_only`, at most 32. It writes `source_scope` and `source_scope_origin`. If no source survives, it returns 409 `source_scope_unavailable`.
+  - Security fix: client `source_scope`, `selected_refs` and `selection_fences` used to be passed through unchecked; they are now stripped.
+  - Web search is suppressed only on picker turns.
+- **Dedicated HNSW build worker** (`c2258f8c`, `d8bd119c`, `f31f7563`, `0c2aeb2b`):
+  - New `search-build-worker` service on queue `arq:search-build`, with `max_jobs=1`, a 2 h job timeout and one deduplicated job per generation.
+  - The build is skipped when the generation is no longer `running`.
+  - The main worker's in-progress timeout stays at about 190 s.
+  - Queue depth and health are wired in.
+- **Chat retrieval fixes** (`32480837`, `eefc2e3d`, `996e5fb5`, `37a83b9e`, `82a2100b`):
+  - The provider hint names the providers beyond the 30-provider cap.
+  - Grounding skips date ranges and grouped durations, and matches real month names only.
+  - Evidence lines show the time; date-only values stay date-only.
+  - The prompt now states that evidence is a sample, not the full set.
+  - The document date window also matches the media `release_date`, through a knowledge public helper.
+- **Connectors** (`d92e7722`, `58ff6ee3`): EMSC `magnitude` and `depth_km` and HN `score` are now validated source fields. Out-of-range values are dropped; the record is kept.
+- **Eval harness** (`68096e32`, `533d6320`, `608156fd`):
+  - `CHAT_EVAL_RERANK_RPM` paces rerank calls.
+  - The judge now sees the turn's evidence (bounded).
+  - Exclusion and correction figures are tolerated when a same-sentence cue is present.
+  - Expected refusals skip `tool_called`.
+
+Full run `test-results/chat-eval/report-20261124T093838Z.json` (rerank RPM 9; 202/202 completed; scope leaks 0 on both legs; no key values in the report or log):
+
+| Leg | Pass | Retrieval recall | Answer recall | Numbers correct | Hidden miss | Rerank |
+|---|---|---|---|---|---|---|
+| tool | 82/101 (was 71) | 0.746 | 0.710 | 85.7% | 10 | — |
+| hybrid | 92/101 (was 55) | 0.996 | 0.966 | 93.9% | 2 | applied 101/101 |
+
+Still open:
+- On the tool leg, gdp2024_en/vi and gdp2023_en make no tool call, even though the hint now names the overflow.
+- btc_yesterday_* fail because the relative date has drifted against the fixed seed dates.
+- volume_count_* on the hybrid leg do not use SQL count.
+- The wikipedia providers are not covered by the date window.
+- The judge still labels 39 hybrid answers "fabricated" and disagrees on 32, so it stays report-only.
+- Ceilings: picker search covers one page of 100 sources; `docker compose stop` can wait up to 2 h for a running build.
+
+Evidence: unit suites passed for chat 1051+, chat_eval 97, search, worker, core and connectors 2597, and web chat vitest 467; ruff, mypy, lint-imports and the size gates are clean. Opus wave review found 1 Critical and 3 Important issues, all fixed. Not run: Playwright and a browser check of the picker.
+
+## 2026-11-24 - Chat retrieval eval and three search/rerank fixes, branch enhance/chat-datasource
+
+Spec `docs/superpowers/specs/2026-11-23-chat-retrieval-eval-design.md`, plan `docs/superpowers/plans/2026-11-23-chat-retrieval-eval.md`. The opt-in eval (`tests/integration/test_chat_real_model_eval.py`, `tests/integration/chat_eval/`) seeds 21 fixture providers plus planted rows (paraphrase, cross-lingual, volume, attribute, media time, injection, local-only). It runs 101 en/vi cases on two legs: `tool` (`query_collected_data`) and `hybrid` (`build_context`: lexical + pgvector + rerank, follow-up rewrite). It grades retrieval and answer recall against hand-authored gold, scope leaks and hidden misses, and runs a report-only JEV judge (`/api/alpha/decisions`). The spec's "no production change" was overridden by owner rulings for three bugs the eval exposed:
+- `81335a23`: search embed calls passed no `before_send`, so the vector leg always failed and fell back to lexical without the user seeing it.
+- `12469670` + `6154ab84`: the HNSW build ran inside `heavy_job_slot`, and `CREATE INDEX CONCURRENTLY` waited on the slot's own transaction, so no generation ever activated. The build now runs after the slot is released, the woken next pass activates the generation, and cancelled builds are logged.
+- `6df39175` + `64b12b22`: the gateway ran an equal egress hook twice (`is not` on bound methods). The rerank lock session leaked and timed itself out, so rerank was always unavailable. The lock session is now also closed on gateway failure.
+
+Full run `test-results/chat-eval/report-20261124T083228Z.json` (claude-haiku-5-5, jina-embeddings-v5-text-small, cohere rerank-multilingual-v3.0; 202/202 completed; scope leaks 0 on both legs):
+
+| Leg | Pass | Retrieval recall | Answer recall | Numbers correct | Hidden miss |
+|---|---|---|---|---|---|
+| tool | 71/101 | 0.721 | 0.578 | 71.4% | 12 (paraphrase, stemming, volume summary) |
+| hybrid | 55/101 (about 82 under the later `tool_used` regrade, `61698e1e`) | 0.991 | 0.896 | 89.8% | 2 |
+
+Findings:
+- Lexical `text_query` misses paraphrase and stemmed wording.
+- EMSC magnitude lives only in summary text, so it cannot be filtered (metadata gap).
+- Rerank was applied in 49 of 101 hybrid cases; the rest got HTTP 429 from the provider's trial key, limited to 10 calls/min.
+- Weak hybrid categories: media_time 0/3, followup 0/2, quake 2/4.
+- 7 tool-leg baseline regressions: gdp ×3, weather_avg ×2, bsky_en, empty_stock_en.
+- The JEV judge labels 46 to 52 answers "fabricated", including numerically correct ones, so it is miscalibrated (it has no evidence context) and stays report-only.
+
+Remaining ceiling: an HNSW build longer than the 180 s cron `job_timeout` is retried every tick; a dedicated arq build job is a follow-up.
+
+Evidence: 1304 unit tests passed (chat_eval, search, chat, model gateway); ruff, mypy, lint-imports, size and function-length gates clean; Opus whole-branch review ready with no Critical findings. Not run: Playwright.
+
 ## 2026-11-23 - Live map NEWS translation (`live_event`), backend slice, branch feature/translate-news
 
 Plan `docs/superpowers/plans/2026-11-23-live-event-translation.md`. New translation resource type `live_event` (owner only, inline title/summary snapshot in `content_translations.source_text`, server-recomputed revision, 30-day retention; ADR exception recorded) and migration `0029_translation_live_event`. Backend only: unit tests, ruff, mypy, import contracts pass; migration not applied to a database; frontend slice pending.

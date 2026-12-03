@@ -768,10 +768,14 @@ def dashboard_preset(preset_id: str) -> DashboardPreset:
 
 
 def validate_preset_slot_sources(
-    preset_id: str, slot_sources: Mapping[str, Sequence[UUID]]
+    preset: DashboardPreset, slot_sources: Mapping[str, Sequence[UUID]]
 ) -> None:
-    """Reject unknown preset slots, sources on live map slots, and mappings above the per-slot ceiling."""
-    slots = {slot.slot_id: slot for slot in dashboard_preset(preset_id).slots}
+    """Reject unknown preset slots, sources on live map slots, and mappings above the per-slot ceiling.
+
+    Takes the resolved preset (static or the generated auto preset) rather than an id, so the
+    auto preset, which is not in the static catalog, can be validated too. Raises ``ValueError``.
+    """
+    slots = {slot.slot_id: slot for slot in preset.slots}
     if not set(slot_sources).issubset(slots):
         raise ValueError("slot_sources contains an unknown preset slot")
     for slot_id, source_ids in slot_sources.items():
@@ -870,3 +874,162 @@ def propose_slot_sources(
     # Preset seeding binds one provider's source to measurement renderers (their scope is single-provider).
     single = descriptor.source_mode == "single" or renderer_id in MEASUREMENT_RENDERERS
     return [item[0] for item in ranked[: 1 if single else multi_limit]]
+
+
+# Preset id for the auto-built "Quick add" layout. It is generated per request and never listed in PRESETS.
+AUTO_PRESET_ID = "auto"
+# Hard ceiling on gadgets one auto preset may create. Keeps headroom over the keyless built-in catalogue
+# (16 slots when every source is picked) while staying well under the 100-instance dashboard cap.
+MAX_AUTO_SLOTS = 32
+# Upper bound on sources bound to one multi-source gadget when the renderer sets no max_sources.
+_AUTO_MULTI_CHUNK = 32
+
+# Ordered shape routes: the first entry whose shape a source produces picks its gadget. Order decides
+# which renderer wins when a source declares several shapes, so keep the more specific shapes first.
+AUTO_ROUTES: tuple[tuple[DataShape, str], ...] = (
+    ("job", "job_list"),
+    ("news", "news_feed"),
+    ("event", "news_feed"),
+    ("messages", "telegram_feed"),
+    ("media", "media_feed"),
+    ("video", "media_feed"),
+    ("project_activity", "github_project"),
+    ("weather", "weather"),
+    ("series", "finance_chart"),
+    ("measurement", "provider_observation"),
+)
+
+# Slot labels for multi-source gadgets; per-source gadgets are labelled with the source name instead.
+AUTO_SHAPE_LABELS: Mapping[str, str] = {
+    "news": "News",
+    "event": "Events",
+    "job": "Jobs",
+    "messages": "Messages",
+    "media": "Media",
+    "video": "Media",
+    "project_activity": "Projects",
+    "weather": "Weather",
+    "series": "Markets",
+    "measurement": "Indicators",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class AutoSource:
+    """One active datasource as seen by the auto builder: its id, provider (None for generic), type and name."""
+
+    id: UUID
+    provider: str | None
+    type: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class AutoPresetPlan:
+    """Auto preset built from sources: the preset, its slot-to-source bindings and sources no gadget fits.
+
+    ``slot_sources`` maps each preset slot id to its source ids in slot order; ``unplaced`` lists sources
+    whose shapes match no route, sorted by ``(provider, type, id)``.
+    """
+
+    preset: DashboardPreset
+    slot_sources: dict[str, list[UUID]]
+    unplaced: list[UUID]
+
+
+def _auto_sort_key(source: AutoSource) -> tuple[str, str, str]:
+    """Order sources deterministically by provider (generic first as ""), type, then id string."""
+    return (source.provider or "", source.type, str(source.id))
+
+
+def _auto_primary_shape(shapes: frozenset[DataShape]) -> DataShape | None:
+    """Return the first route shape (in ``AUTO_ROUTES`` order) a source produces, or None when none routes."""
+    for shape, _renderer in AUTO_ROUTES:
+        if shape in shapes:
+            return shape
+    return None
+
+
+def _auto_group_slots(
+    renderer_id: str,
+    shape: DataShape,
+    members: list[AutoSource],
+    labels: Mapping[str, str] | None = None,
+) -> tuple[list[PresetSlot], dict[str, list[UUID]]]:
+    """Split one shape group into gadget slots and their source bindings.
+
+    Measurement and single-source renderers take one source per gadget (matching how preset seeding
+    binds them), labelled with the source name. Other renderers chunk by their ``max_sources`` (default
+    32) and get the shape label, numbered when the group needs several chunks. ``labels`` (keyed by shape)
+    overrides ``AUTO_SHAPE_LABELS`` for the shapes it names, so the owner's locale can label the gadgets.
+    """
+    shape_label = (labels or {}).get(shape) or AUTO_SHAPE_LABELS[shape]
+    descriptor = renderer_descriptor(renderer_id)
+    per_source = descriptor.source_mode == "single" or renderer_id in MEASUREMENT_RENDERERS
+    chunk_size = 1 if per_source else (descriptor.max_sources or _AUTO_MULTI_CHUNK)
+    chunks = [members[start : start + chunk_size] for start in range(0, len(members), chunk_size)]
+    slots: list[PresetSlot] = []
+    bindings: dict[str, list[UUID]] = {}
+    for number, chunk in enumerate(chunks, start=1):
+        slot_id = f"{renderer_id}_{shape}_{number}"
+        if per_source:
+            label = chunk[0].name
+        elif len(chunks) > 1:
+            label = f"{shape_label} {number}"
+        else:
+            label = shape_label
+        slots.append(PresetSlot(slot_id, renderer_id, label))
+        bindings[slot_id] = [source.id for source in chunk]
+    return slots, bindings
+
+
+def build_auto_preset(
+    sources: Sequence[AutoSource], labels: Mapping[str, str] | None = None
+) -> AutoPresetPlan:
+    """Group sources into gadget slots by their routed data shape. Pure: no I/O, no persistence.
+
+    Each source takes the first ``AUTO_ROUTES`` shape it produces (per ``source_data_shapes``); sources with
+    no routable shape go to ``unplaced``. Output is independent of input order. Slots follow route order,
+    then chunk number. Raises ``GadgetConfigError`` (a ``ValueError``, code ``too_many_auto_slots``) when more than
+    ``MAX_AUTO_SLOTS`` gadgets would be created. ``labels`` optionally localizes the shape labels (see
+    ``_auto_group_slots``); it only affects slot labels, never grouping. Raises ``GadgetConfigError``
+    (code ``unknown_auto_label_shape``) when a label key is not in ``AUTO_SHAPE_LABELS``.
+    """
+    # Reject label keys that name no auto route, so a typo cannot silently fall back to English.
+    unknown_labels = sorted(set(labels or {}) - set(AUTO_SHAPE_LABELS))
+    if unknown_labels:
+        raise GadgetConfigError(
+            f"auto_slot_labels has unknown shape keys: {', '.join(unknown_labels)}",
+            code="unknown_auto_label_shape",
+            field="auto_slot_labels",
+        )
+    groups: dict[DataShape, list[AutoSource]] = {}
+    unplaced: list[AutoSource] = []
+    for source in sorted(sources, key=_auto_sort_key):
+        shape = _auto_primary_shape(source_data_shapes(source.provider, source.type))
+        if shape is None:
+            unplaced.append(source)
+        else:
+            groups.setdefault(shape, []).append(source)
+    renderer_by_shape = dict(AUTO_ROUTES)
+    slots: list[PresetSlot] = []
+    slot_sources: dict[str, list[UUID]] = {}
+    for shape, _renderer in AUTO_ROUTES:
+        if shape not in groups:
+            continue
+        group_slots, bindings = _auto_group_slots(
+            renderer_by_shape[shape], shape, groups[shape], labels
+        )
+        slots.extend(group_slots)
+        slot_sources.update(bindings)
+    if len(slots) > MAX_AUTO_SLOTS:
+        raise GadgetConfigError(
+            f"auto preset would create more than {MAX_AUTO_SLOTS} gadgets",
+            code="too_many_auto_slots",
+        )
+    preset = DashboardPreset(AUTO_PRESET_ID, "Quick add", "purpose", tuple(slots))
+    return AutoPresetPlan(
+        preset=preset,
+        slot_sources=slot_sources,
+        unplaced=[source.id for source in unplaced],
+    )

@@ -52,13 +52,15 @@ export function useWebSearchToggle(data: ChatSessionData, full: boolean) {
  * selection can still grow.
  */
 function buildComposerMenu(data: ChatSessionData, attachmentsBlocked: boolean) {
-  const { chatCtrl, composer, attachments } = data;
-  const canAddContext = !chatCtrl.context || chatCtrl.context.kind === 'selection';
+  const { chatCtrl, composer, attachments, sourceMention } = data;
+  // Chosen `@` sources hold the turn to their scope, so adding context or attachments would widen it.
+  const hasSources = sourceMention.chips.length > 0;
+  const canAddContext = (!chatCtrl.context || chatCtrl.context.kind === 'selection') && !hasSources;
   return {
     onAddContext: canAddContext ? () => composer.setContextPickerOpen(true) : undefined,
     onTemplates: () => composer.setTemplatesOpen(true),
     onAttach: () => composer.fileInputRef.current?.click(),
-    attachDisabled: attachmentsBlocked || attachments.full,
+    attachDisabled: attachmentsBlocked || attachments.full || hasSources,
     share: { checked: attachments.shareWithModel, disabled: attachmentsBlocked, onChange: attachments.setShareWithModel },
   };
 }
@@ -160,7 +162,7 @@ function SessionTemplates({ data, onSend }: { data: ChatSessionData; onSend: (co
  * @param props - See {@link SessionComposerProps}.
  */
 export function SessionComposer({ data, profiles, mode, onSend, onStop, onCancelEdit }: SessionComposerProps) {
-  const { attachments, live } = data;
+  const { live } = data;
   const full = mode === 'full';
   const attachmentsBlocked = data.busy || data.attachmentsUnavailable;
   const webSearch = useWebSearchToggle(data, full);
@@ -173,11 +175,13 @@ export function SessionComposer({ data, profiles, mode, onSend, onStop, onCancel
         onSend={onSend}
         onStop={onStop}
         editing={full && data.effectiveEditingMessageId && !data.pendingMessageMutation ? { onCancel: onCancelEdit } : undefined}
-        attachmentBusy={attachmentsBlocked || attachments.full}
+        attachmentBusy={!data.canAttachFiles}
         isStreaming={live.isStreaming}
         disabled={live.isPending}
         {...modelBinding(data)}
         {...fullExtras}
+        sourceMention={full ? data.sourceMention : undefined}
+        textareaRef={data.sourceTextareaRef}
         webSearch={webSearch}
         autoFocusKey={full ? (data.chatCtrl.activeConversationId ?? '') : undefined}
       />

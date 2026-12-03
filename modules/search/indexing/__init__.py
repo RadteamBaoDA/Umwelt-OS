@@ -24,6 +24,7 @@ from modules.search.indexing._common import (
     ACTIVE_INDEX_CURSOR_KEY,
     AUTO_INDEX_CURSOR_KEY,
     AUTO_INDEX_RETRY_DELAY,
+    BIT_RERANK_CANDIDATES,
     INDEX_EVENT_ITEMS,
     INDEX_EVENT_SECONDS,
     INDEX_RUN_BATCH_ITEMS,
@@ -35,6 +36,7 @@ from modules.search.indexing._common import (
     SCAN_PAGE,
     EmbeddingAuthority,
     IndexProjection,
+    VectorTier,
     _admit,
     _commit_index_change,
     _index_projection,
@@ -45,6 +47,9 @@ from modules.search.indexing._common import (
     embedding_values,
     gateway,
     logger,
+    previous_generation_authority,
+    vector_expression,
+    vector_tier,
 )
 from modules.search.indexing._generations import (
     _dedupe_or_create,
@@ -54,7 +59,6 @@ from modules.search.indexing._generations import (
     create_generation_for_authority,
 )
 from modules.search.indexing._run_finalize import (
-    _build_index_outside_transaction,
     _drop_pending_item,
     _fail_item,
     _finalize_exhausted_generation,
@@ -69,8 +73,11 @@ from modules.search.indexing._run_types import (
     _SourceStale,
 )
 from modules.search.indexing._runner import (
+    SEARCH_BUILD_QUEUE,
     _candidate_page,
     _index_generation,
+    _index_pending_chunks_in_slot,
+    build_search_vector_index,
     index_pending_chunks,
 )
 from modules.search.indexing._single import (
@@ -85,6 +92,7 @@ from modules.search.indexing._vector_index import (
     async_engine_for_session,
     build_vector_index_concurrently,
     purge_version_embeddings,
+    vector_index_is_valid,
     vector_index_name,
     vector_index_statements,
 )
@@ -93,6 +101,10 @@ from modules.sources import public as sources
 
 __all__ = [
     "MAX_VECTOR_DIMENSIONS",
+    "BIT_RERANK_CANDIDATES",
+    "VectorTier",
+    "vector_tier",
+    "vector_expression",
     "AUTO_INDEX_CURSOR_KEY",
     "ACTIVE_INDEX_CURSOR_KEY",
     "QUEUED_INDEX_CURSOR_KEY",
@@ -114,12 +126,14 @@ __all__ = [
     "embedding_values",
     "gateway",
     "configured_embedding",
+    "previous_generation_authority",
     "EmbeddingAuthority",
     "capture_authority",
     "eligible_chunks",
     "vector_index_name",
     "vector_index_statements",
     "HNSW_BUILD_STATEMENT_TIMEOUT_MS",
+    "SEARCH_BUILD_QUEUE",
     "build_vector_index_concurrently",
     "async_engine_for_session",
     "activate_generation",
@@ -139,7 +153,6 @@ __all__ = [
     "_finalize_exhausted_generation",
     "_drop_pending_item",
     "_fail_item",
-    "_build_index_outside_transaction",
     "_claim_next_chunk",
     "_embed_claimed_chunk",
     "_publish_embedding",
@@ -156,7 +169,10 @@ __all__ = [
     "_process_claimed_batch",
     "_candidate_page",
     "index_pending_chunks",
+    "build_search_vector_index",
+    "_index_pending_chunks_in_slot",
     "_index_generation",
+    "vector_index_is_valid",
     "read_cursor, write_cursor",
     "ai_settings",
     "sources",

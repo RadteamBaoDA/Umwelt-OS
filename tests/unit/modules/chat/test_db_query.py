@@ -117,7 +117,8 @@ def test_db_query_tool_spec_is_pinned() -> None:
     import json
 
     digest = hashlib.sha256(json.dumps(build_db_query_tool_spec()).encode()).hexdigest()
-    assert digest == "b0d729fa26797dfe028bf42953068a24f786463d32d973865751f18c0c5beb5f"
+    # Re-pinned for the intended description changes (rank_by measurement and date guidance, excerpt limit, text_query AND and language).
+    assert digest == "9075da7138ed9330ad7be9dc70dc1152d3481d99e39bf2ae1d94b8d6bfe96827"
 
 
 def test_provider_specs_realtime_tier_skip_embedding_and_retention() -> None:
@@ -394,11 +395,11 @@ async def test_active_collected_providers_follow_turn_scope() -> None:
 
     s = _S()
     kw = {"workspace_id": uuid4(), "allow_local_only": False}
-    assert await active_collected_providers(s, **kw) == ["emsc_quakes", "usgs"]  # type: ignore[arg-type]
+    assert await active_collected_providers(s, **kw) == (["emsc_quakes", "usgs"], 0)  # type: ignore[arg-type]
     assert "local_only" in s.sql[0]
     n = len(s.sql)
-    assert await active_collected_providers(s, source_scope=[], **kw) == []  # type: ignore[arg-type]
-    assert await active_collected_providers(s, source_scope=["nope"], **kw) == []  # type: ignore[arg-type]
+    assert await active_collected_providers(s, source_scope=[], **kw) == ([], 0)  # type: ignore[arg-type]
+    assert await active_collected_providers(s, source_scope=["nope"], **kw) == ([], 0)  # type: ignore[arg-type]
     assert len(s.sql) == n  # fail closed without touching the database
     await active_collected_providers(s, source_scope=[str(uuid4())], **kw)  # type: ignore[arg-type]
     assert len(s.sql) == n + 1 and "sources.id IN" in s.sql[-1]
@@ -792,3 +793,60 @@ def test_provider_hint_lists_bounded_metric_ids() -> None:
     assert cat[0] in _provider_hint([cat[0]])
     open_p = next(p for p, v in metric_catalog().items() if v.metrics_open)
     assert "(open)" in _metric_catalog_hint([open_p])
+
+
+@pytest.mark.asyncio
+async def test_active_collected_providers_reports_overflow_past_the_hint_cap() -> None:
+    """Past 30 distinct providers the hint keeps the first 30 sorted ids and reports how many were left out."""
+    from modules.chat.db_query import active_collected_providers
+
+    rows = [SimpleNamespace(id=uuid4(), provider=f"p{i:02d}", name="n") for i in range(34)]
+
+    class _S:
+        async def execute(self, stmt: object) -> SimpleNamespace:
+            return SimpleNamespace(all=lambda: rows)
+
+    ids, overflow = await active_collected_providers(
+        _S(),  # type: ignore[arg-type]
+        workspace_id=uuid4(),
+        allow_local_only=False,
+    )
+    assert ids == [f"p{i:02d}" for i in range(30)]
+    assert overflow == 4
+
+
+def test_provider_hint_names_the_overflow_count() -> None:
+    """The overflow sentence appears only when providers were cut, and tells the model to omit the filter."""
+    from modules.chat._worker.setup import _gadget_note, _provider_hint
+
+    assert "more; omit providers" not in _provider_hint(["usgs"])
+    assert "…and 4 more; omit providers to search all" in _provider_hint(["usgs"], overflow=4)
+    assert "and 4 more" in _gadget_note({}, True, ["usgs"], overflow=4)
+
+
+@pytest.mark.asyncio
+async def test_structured_documents_rank_phrase_matches_first_within_source() -> None:
+    """P6: a phrase rank expression leads the per-source ROW_NUMBER ordering, before recency."""
+    from modules.chat import db_query
+    from modules.chat._db_attributes import phrase_title_match
+
+    captured: list[str] = []
+
+    class _Session:
+        async def execute(self, stmt: object) -> SimpleNamespace:
+            captured.append(str(stmt))
+            return SimpleNamespace(all=lambda: [])
+
+    rank = phrase_title_match("Maluku Barat Daya")
+    await db_query._select_structured_documents(_Session(), [], 25, phrase_rank=rank)  # type: ignore[arg-type]
+    over = captured[0].split("row_number() OVER (")[1].split(") AS source_rank")[0]
+    assert over.index("regexp_replace") < over.index("coalesce")
+
+
+def test_text_query_description_says_every_word_must_match() -> None:
+    """text_query tells the model that all words must appear and to search in the document's language."""
+    desc = build_db_query_tool_spec()["function"]["parameters"]["properties"]["text_query"][
+        "description"
+    ]
+    assert "Every word must appear (AND)" in desc
+    assert "Use the document's language" in desc

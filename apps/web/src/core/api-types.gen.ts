@@ -5494,8 +5494,10 @@ export interface paths {
          * Probe Draft
          * @description Probe an unsaved remote draft with synthetic input and transient authorization.
          *
-         *     A supported ``embeddings`` probe also returns ``dimensions``, the length of the returned vector. The optional
-         *     body ``role`` only labels telemetry; a draft never selects or stores a saved role mapping.
+         *     A supported ``embeddings`` probe also returns ``dimensions`` (the default size to save), ``native_dimensions``,
+         *     ``dimension_options`` (sizes the provider honours) and, when a size was requested, ``requested_dimensions``;
+         *     see ``_probe_embedding_dimensions``. The optional body ``role`` only labels telemetry; a draft never selects
+         *     or stores a saved role mapping.
          */
         post: operations["probe_draft_api_v1_settings_models_draft_test_post"];
         delete?: never;
@@ -10181,6 +10183,8 @@ export interface components {
             model: string;
             /** Provider Id */
             provider_id?: string | null;
+            /** Requested Dimensions */
+            requested_dimensions?: number | null;
             /** Role */
             role?: ("chat" | "brief" | "background" | "embedding" | "reranker" | "vision") | null;
             /** Version */
@@ -13526,6 +13530,8 @@ export interface components {
             revision_of_message_id?: string | null;
             /** Role */
             role: string;
+            /** Source Scope */
+            source_scope?: string[];
             /** Suggestions */
             suggestions?: string[];
             /** Task */
@@ -13641,6 +13647,8 @@ export interface components {
              * @enum {string}
              */
             reasoning_effort: "off" | "low" | "medium" | "high";
+            /** Requested Dimensions */
+            requested_dimensions?: number | null;
             /** Version */
             version?: string | null;
         };
@@ -14597,6 +14605,12 @@ export interface components {
          * @description Validate preset apply intent; replace and append require an explicit target and current revision.
          */
         PresetApplyRequest: {
+            /** Auto Slot Labels */
+            auto_slot_labels?: {
+                [key: string]: string;
+            };
+            /** Auto Source Ids */
+            auto_source_ids?: string[];
             /** Expected Revision */
             expected_revision?: number | null;
             /**
@@ -14675,12 +14689,23 @@ export interface components {
             target_revision: number | null;
             /** Template Version */
             template_version: number;
+            /** Unplaced Source Ids */
+            unplaced_source_ids?: string[];
         };
         /**
          * PresetPreviewRequest
          * @description Describe an owner-selected source mapping and optional preview target.
+         *
+         *     ``auto_source_ids`` is the only source input of the ``auto`` preset and cannot be combined with
+         *     ``slot_sources``; static presets reject it. Both rules are enforced in ``_presets._resolve_preset``.
          */
         PresetPreviewRequest: {
+            /** Auto Slot Labels */
+            auto_slot_labels?: {
+                [key: string]: string;
+            };
+            /** Auto Source Ids */
+            auto_source_ids?: string[];
             /** Slot Sources */
             slot_sources?: {
                 [key: string]: string[];
@@ -14701,6 +14726,8 @@ export interface components {
             highlight_rules: {
                 [key: string]: unknown;
             }[];
+            /** Label */
+            label?: string | null;
             /** Renderer */
             renderer: string;
             /** Scope */

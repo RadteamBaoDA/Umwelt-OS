@@ -17,6 +17,7 @@ from modules.search.indexing._common import (
     _admit,
     _commit_index_change,
     _index_projection,
+    _rate_limited,
     _vector_literal,
     eligible_chunks,
     embedding_values,
@@ -44,9 +45,9 @@ async def _claim_next_chunk(ctx: _RunContext, state: _RunState) -> _ClaimedChunk
 
     Lock order: access fence -> generation row. Returns ``None`` when the loop must stop: denial
     (401/403/404/409), Search disabled, generation gone/not claimable, nothing above the keyset,
-    or nothing pending (``state.idle`` set when the generation is not running; a running one is
-    finalized). Other admission errors propagate. Advances ``state.last_chunk`` and creates the
-    ``SearchIndexItem`` row; the queued->running claim is published, per-chunk progress is not.
+    or nothing pending (``state.idle`` if the generation is not running; a running one is
+    finalized, deferring any HNSW build to ``state.pending_build``). Admission errors propagate.
+    Advances ``state.last_chunk``, creates the ``SearchIndexItem`` row, publishes queued->running.
     """
     async with ctx.factory() as session:
         try:
@@ -103,9 +104,8 @@ async def _claim_next_chunk(ctx: _RunContext, state: _RunState) -> _ClaimedChunk
             claim = claim.where(DocumentChunk.id > state.last_chunk)
         row = (await session.execute(claim.order_by(DocumentChunk.id).limit(1))).first()
         if row is None and state.last_chunk is not None:
-            # Chunk ids are random UUIDs and items may remain pending, so "nothing above the
-            # keyset" does not mean "nothing pending": never finalize here; the next
-            # invocation's first (unfiltered) probe decides finalize/idle.
+            # Chunk ids are random UUIDs and items may stay pending, so "nothing above the keyset"
+            # is not "nothing pending": the next invocation's unfiltered first probe finalizes.
             await session.rollback()
             return None
         if row is None and generation.status != "running":
@@ -113,7 +113,9 @@ async def _claim_next_chunk(ctx: _RunContext, state: _RunState) -> _ClaimedChunk
             state.idle = True  # nothing pending: let the page scan move on
             return None
         if row is None:
-            await _finalize_exhausted_generation(session, ctx, generation, before, access_fence)
+            state.pending_build = await _finalize_exhausted_generation(
+                session, ctx, generation, before, access_fence
+            )
             return None
         chunk_id, content, source_id = row
         state.last_chunk = chunk_id
@@ -211,6 +213,7 @@ async def _embed_claimed_chunk(
         mapping,
         ctx.original.policy,
         [claimed.content],
+        before_send=recheck_send,
     )
     values, returned_model = embedding_values(response, claimed.dimensions)
     return values, returned_model, source_generation
@@ -351,7 +354,8 @@ async def _process_claimed_chunk(
 
     Returns True to continue with the next chunk, False to stop the batch. Authority changes and
     401/403/404/409 admission denials stop (the item stays pending for a fresh invocation); a
-    stale Source drops the item; gateway/Redis/value errors fail the item; other errors propagate.
+    stale Source drops the item; a provider rate limit or open breaker stops the batch with the item
+    pending; other gateway/Redis/value errors fail the item; other errors propagate.
     """
     try:
         embedded = await _embed_claimed_chunk(ctx, claimed)
@@ -389,7 +393,9 @@ async def _process_claimed_chunk(
             item_id=claimed.item_id,
             workspace_id=ctx.workspace_id,
         )
-    except (ModelGatewayError, RedisError, ValueError):
+    except (ModelGatewayError, RedisError, ValueError) as exc:
+        if _rate_limited(exc):
+            return False  # rate limit / breaker open: item stays pending; resumed next pass
         await _fail_item(
             ctx.factory,
             scope=ctx.scope,

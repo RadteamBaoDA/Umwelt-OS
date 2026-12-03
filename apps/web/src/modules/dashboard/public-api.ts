@@ -3,6 +3,9 @@
 export {
   type GadgetDefinition,
   type HighlightRule,
+  type PresetPreview,
+  type PresetPreviewRequest,
+  applyDashboardPreset,
   dashboardKeys,
   evaluateGadgetHighlights,
   getGadgetDefinitionUsage,
@@ -10,6 +13,7 @@ export {
   listGadgetDefinitions,
   listGadgetSources,
   patchGadgetDefinition,
+  previewDashboardPreset,
   previewHighlightRules,
 } from './api';
 export { BriefText } from './brief-text';

@@ -118,6 +118,40 @@ export interface MessageSuggestions {
   suggestions: string[];
 }
 
+/** A source the `@` picker may scope a turn to: only sources that have collected data. */
+export interface ChatSourceOption {
+  id: string;
+  name: string;
+}
+
+/**
+ * Lists the owner's sources that can answer a scoped turn: active or paused, not local-only, with at least one successful
+ * collection. Uses the bounded gadget-sources list (first 100 rows); the eligibility filter runs client-side.
+ *
+ * @param signal - Aborts the request when the picker closes.
+ * @returns Eligible sources in server order.
+ * @throws ApiError when the list request fails.
+ */
+export async function listChatSourceOptions(signal?: AbortSignal): Promise<ChatSourceOption[]> {
+  const page = await apiRequest<ApiResponse<'/api/v1/gadget-sources'>>('/api/v1/gadget-sources?limit=100', { signal });
+  return page.items
+    .filter((source) => (source.status === 'active' || source.status === 'paused') && !source.local_only && source.last_success_at)
+    .map(({ id, name }) => ({ id, name }));
+}
+
+/**
+ * Lists the owner's sources as id/name pairs with no eligibility filter, so a sent turn's `@` scope can still be named
+ * after its source was paused, archived or made local-only. Bounded to the first 100 rows like {@link listChatSourceOptions}.
+ *
+ * @param signal - Aborts the request when the message list unmounts.
+ * @returns Every listed source; ids missing from this list are shown as unavailable by the caller.
+ * @throws ApiError when the list request fails.
+ */
+export async function listChatSourceNames(signal?: AbortSignal): Promise<ChatSourceOption[]> {
+  const page = await apiRequest<ApiResponse<'/api/v1/gadget-sources'>>('/api/v1/gadget-sources?limit=100', { signal });
+  return page.items.map(({ id, name }) => ({ id, name }));
+}
+
 /**
  * Bounded client context linking a chat session to specific resources or filters.
  */
@@ -129,6 +163,10 @@ export interface ChatContext {
   gadgetId?: string;
   title?: string;
   renderer?: string;
+  /**
+   * Gadget Source ids that scope this turn's retrieval and data tool (set by the `@` picker). The server validates them and
+   * answers 409 `source_scope_unavailable` when none survive.
+   */
   sourceIds?: string[];
   scope?: Record<string, unknown>;
   items?: Array<{
@@ -175,6 +213,8 @@ export interface ChatMessage {
   uncited?: boolean;
   /** Follow-up question suggestions written after the answer settled; absent or empty when none. */
   suggestions?: string[];
+  /** Source ids the `@` picker scoped this user turn to (server `MessageRead.source_scope`); empty for other messages. */
+  source_scope?: string[];
   response_id: string | null;
   /** Allowlisted scheduled-task fields (server `MessageRead.task`); null/absent for ordinary messages. */
   task?: components['schemas']['DailyBriefMessageMeta'] | components['schemas']['TopicWatchMessageMeta'] | null;

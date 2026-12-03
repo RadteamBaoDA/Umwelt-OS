@@ -121,7 +121,6 @@
   "effort.high": "High",
   "briefModel": "Brief model",
   "selectModel": "Select a model",
-  "dimensionsChangedWarning": "Changing dimensions requires re-indexing graph and search data.",
   "cap.passed": "Passed",
   "cap.failed": "Failed",
   "cap.unsupported": "Not supported",
@@ -300,5 +299,16 @@
   "visionModel": "Vision model",
   "noneOption": "None",
   "embedding.checking": "Checking the embedding model…",
-  "embedding.probeFailed": "Could not check this embedding model. Pick it again or test the provider connection; it cannot be saved until the check passes."
+  "embedding.probeFailed": "Could not check this embedding model. Pick it again or test the provider connection; it cannot be saved until the check passes.",
+  "embedding.dimensions": "Vector size",
+  "embedding.dimensionsNative": "{dimensions} (native)",
+  "embedding.dimensionsFixed": "This model returns a fixed size of {dimensions} dimensions.",
+  "embedding.dimensionsHelp": "Smaller sizes use less storage and search faster; larger sizes can match more precisely.",
+  "embedding.dimensionsRejected": "The provider ignored the requested size. Pick another size.",
+  "embedding.dimensionsRecheck": "Check sizes",
+  "reindex.title": "Re-index all content?",
+  "reindex.body": "Changing the embedding model or vector size makes existing vectors incompatible. Every document will be embedded again with {model} ({dimensions} dimensions). This sends your indexable content to the provider again and can take a while.",
+  "reindex.serving": "Until the new index is ready, search keeps using the current index.",
+  "reindex.confirm": "Save and re-index",
+  "reindex.cancel": "Cancel"
 }

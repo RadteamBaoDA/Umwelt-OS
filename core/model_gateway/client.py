@@ -868,7 +868,7 @@ class ModelGateway:
     ) -> Any:
         """Execute a chat, embedding, or rerank call with at most two attempts and normalize its response.
 
-        Each attempt re-runs the gateway-owned ``before_send`` plus the caller's fence and re-checks policy.
+        Each attempt re-runs the gateway-owned ``before_send`` plus the caller's fence (skipped when it equals the gateway hook under ``==``, so an equal hook runs once) and re-checks policy.
         A ``max_tokens`` 400 clamps once (mutating ``body``); transient statuses retry once via the shared
         breaker logic. The protocol-specific wire call is delegated to ``self.protocol``.
         """
@@ -880,7 +880,7 @@ class ModelGateway:
                     # Keep the gateway-owned settings check even when a scoped
                     # operation adds its own source/evidence freshness fence.
                     await self.before_send()
-                    if before_send is not None and before_send is not self.before_send:
+                    if before_send is not None and before_send != self.before_send:
                         await before_send()
                     if not self._policy_matches(policy) or not may_send(
                         policy, role, mapping, self.destination_id, bool(self.api_key), capability
@@ -1384,7 +1384,7 @@ class ModelGateway:
 
         ``tools`` (OpenAI function specs) require both ``streaming`` and ``tools`` capabilities to
         pass ``may_send``; stored ``unsupported`` tools evidence raises CapabilityUnsupported before any I/O.
-        Missing streaming/tools evidence never blocks.
+        Missing streaming/tools evidence never blocks; a caller ``before_send`` equal to the gateway hook runs once per attempt (see ``_send_with_retries``).
         ``tool_choice`` and ``max_tokens`` are forwarded only when not None. A configured ``reasoning_effort``
         (chat role) is sent as the OpenAI-compatible ``reasoning_effort`` parameter; if the provider answers
         400/422 naming it (or ``thinking``/``effort``, as Anthropic does) before any chunk, it is dropped once with
@@ -1408,7 +1408,7 @@ class ModelGateway:
                 while True:  # bounded: at most 3 opens (effort drop, then clamp, then success; otherwise one retry)
                     try:
                         await self.before_send()
-                        if before_send is not None and before_send is not self.before_send:
+                        if before_send is not None and before_send != self.before_send:
                             await before_send()
                         if not self._stream_allowed(policy, role, mapping, capabilities):
                             raise PrivacyPolicyDenied("Model request denied by privacy policy")
@@ -1444,7 +1444,7 @@ class ModelGateway:
 
         Always returns the OpenAI shape ``{"data": [{"embedding": [...], "index": n}]}``. Cohere models
         (id contains ``cohere``) are sent the native v2 body (``texts``/``input_type``/``embedding_types``)
-        and their ``embeddings.float`` reply is converted to that shape.
+        and their ``embeddings.float`` reply is converted to that shape. OpenAI path adds ``dimensions`` when the mapping requests it (never cohere).
         """
         if mapping is None or "cohere" not in mapping.model.lower():
             return await self._request(
@@ -1453,7 +1453,7 @@ class ModelGateway:
                 policy,
                 "embeddings",
                 "embeddings",
-                {"input": inputs},
+                {"input": inputs, **(mapping.embed_body_extra() if mapping else {})},
                 probe,
                 before_send,
             )

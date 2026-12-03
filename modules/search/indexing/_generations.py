@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from core.config import Settings
 from core.errors import ConflictError, DomainError
-from core.model_gateway.schemas import ModelMapping
+from core.model_gateway.schemas import DEFAULT_PROVIDER_ID, ModelMapping
 from core.realtime import commit_with_replay
 from core.worker_cursors import read_cursor, write_cursor
 from core.workspaces import public as workspaces
@@ -48,7 +48,8 @@ async def _dedupe_or_create(
     Returns None only when ``honor_retry_delay`` finds a recent matching failed run, so
     the retry decision is made under serialization rather than from a stale pre-lock read.
     ``model_identity`` (stored in the legacy ``gateway_identity`` column) identifies the embedding model/provider
-    space only, so web search, prompt or preference saves never force a rebuild.
+    space only, so web search, prompt or preference saves never force a rebuild. New generations record the mapping's
+    provider and requested size (so they can serve after a later settings change); a matching legacy row is stamped.
     """
     if honor_retry_delay:
         latest = await session.scalar(
@@ -101,6 +102,9 @@ async def _dedupe_or_create(
         and existing.model_id == mapping.model
         and existing.model_version == mapping.version
     ):
+        if existing.provider_id is None:
+            existing.provider_id = mapping.provider_id or DEFAULT_PROVIDER_ID
+            existing.requested_dimensions = mapping.requested_dimensions
         await commit_with_replay(
             session,
             [],
@@ -114,6 +118,8 @@ async def _dedupe_or_create(
         model_id=mapping.model,
         model_version=mapping.version,
         gateway_identity=model_identity,
+        provider_id=mapping.provider_id or DEFAULT_PROVIDER_ID,
+        requested_dimensions=mapping.requested_dimensions,
     )
     session.add(generation)
     await session.flush()
@@ -213,7 +219,7 @@ async def create_generation_for_authority(
     return await _dedupe_or_create(
         session,
         mapping,
-        config.model_identity,
+        config.embedding_identity,
         scope=scope,
         multi_workspace_enabled=multi_workspace_enabled,
         access_fence=access_fence,

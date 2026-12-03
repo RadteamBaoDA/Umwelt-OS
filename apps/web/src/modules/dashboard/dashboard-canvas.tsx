@@ -136,6 +136,7 @@ export function DashboardCanvas(props: CanvasProps) {
         variant={activeDashboard ? 'empty' : 'none'}
         isAdminViewer={isAdminViewer}
         canEditLayout={session.canEditLayout}
+        presetsLocked={session.isDirty}
         onOpenPresets={props.onOpenPresets}
         onCreateDashboard={props.onCreateDashboard}
         onStartEmpty={() => {

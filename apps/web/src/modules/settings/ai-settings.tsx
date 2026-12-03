@@ -13,6 +13,13 @@ import { apiFailureKey } from '@/core/api-failure-key';
 import { useWorkspaceSession } from '@/core/app-shell/workspace-shell';
 import { AgentSettingsWorkspace } from '@/modules/agents';
 import { CheckboxField, SettingsActions, SettingsPageHeader, SettingsSection } from './settings-layout';
+import {
+  EmbeddingDimensionPicker,
+  embeddingSpaceChanged,
+  ReindexConfirmDialog,
+  requestSearchReindex,
+  type EmbeddingSizes,
+} from './embedding-dimensions';
 import type { BrowseOpenRouter, OpenRouterBrowseResult } from './openrouter-model-browser';
 import {
   carryMaxTokens,
@@ -59,7 +66,19 @@ const CAPABILITY_KEYS = {
   reranking: 'capability.reranking',
 } as const;
 
-type Capability = { role: string; capability: string; result: string; expires_at: string; dimensions?: number; detail?: string };
+type Capability = {
+  role: string;
+  capability: string;
+  result: string;
+  expires_at: string;
+  dimensions?: number;
+  requested_dimensions?: number;
+  /** Probe-only: the model's native vector size. */
+  native_dimensions?: number;
+  /** Probe-only: sizes the provider honoured in verification (a single entry means a fixed size). */
+  dimension_options?: number[];
+  detail?: string;
+};
 type AISettings = {
   configuration_revision: number;
   providers: ProviderRead[];
@@ -129,9 +148,14 @@ function withoutKey<T>(record: Record<string, T>, key: string): Record<string, T
 }
 
 /** Loads AI, provider, privacy and specialist settings while guarding unsaved gateway drafts. */
+/**
+ * Settings page for providers, models, defaults, embeddings, budgets and privacy. Saving a change to the embedding
+ * vector space first asks the owner to confirm a re-index; confirming saves and then queues the re-index.
+ */
 export function AISettingsWorkspace() {
   const s0 = useAiSettingsState();
-  const { t, query, saved, dirty, save } = s0;
+  const { t, query, saved, dirty, save, csrfToken } = s0;
+  const [reindexOpen, setReindexOpen] = useState(false);
   const s1 = useAiDraftPersistence(s0);
 
   const s2 = useAiModelActions(s1);
@@ -166,7 +190,9 @@ export function AISettingsWorkspace() {
         className="flex flex-col gap-5"
         onSubmit={(event) => {
           event.preventDefault();
-          save.mutate(saved);
+          // A changed vector space makes stored vectors incompatible, so the owner confirms before the re-index.
+          if (embeddingSpaceChanged(query.data?.defaults?.embedding, saved.defaults?.embedding)) setReindexOpen(true);
+          else save.mutate(saved);
         }}
       >
         <ProvidersAndModelsSections vm={vm} />
@@ -175,6 +201,19 @@ export function AISettingsWorkspace() {
         <PrivacyDetails vm={vm} />
         <AiSettingsFooter vm={vm} />
       </form>
+      <ReindexConfirmDialog
+        open={reindexOpen}
+        onOpenChange={setReindexOpen}
+        model={saved.defaults?.embedding?.model ?? ''}
+        dimensions={saved.defaults?.embedding?.dimensions ?? null}
+        onConfirm={() => {
+          setReindexOpen(false);
+          save.mutate(saved, {
+            // A failed request is not shown: the scheduled reconciler queues the same re-index on its next pass.
+            onSuccess: () => requestSearchReindex(csrfToken).catch(() => undefined),
+          });
+        }}
+      />
       <details className={advancedClass}>
         <summary className={summaryClass}>{t('agents.automations')}</summary>
         <div className="pb-5">
@@ -249,7 +288,10 @@ function ProvidersAndModelsSections({ vm }: { vm: AISettingsWorkspaceVm }) {
     set,
     defaults,
     embeddingStatus,
-    embeddingDimsChanged,
+    embeddingSizes,
+    draftProbe,
+    pickEmbeddingSize,
+    recheckEmbedding,
     changeModels,
     pickDefault,
     pickMaxTokens,
@@ -297,11 +339,15 @@ function ProvidersAndModelsSections({ vm }: { vm: AISettingsWorkspaceVm }) {
             onMaxTokens={pickMaxTokens}
             t={t}
           />
-          {embeddingDimsChanged && (
-            <p className="error m-0 text-sm" role="status">
-              {t('dimensionsChangedWarning')}
-            </p>
-          )}
+          <EmbeddingDimensionPicker
+            mapping={defaults.embedding}
+            sizes={embeddingSizes}
+            disabled={save.isPending}
+            checking={embeddingStatus === 'checking'}
+            rejected={draftProbe.isError && defaults.embedding?.requested_dimensions != null}
+            onPick={pickEmbeddingSize}
+            onRecheck={recheckEmbedding}
+          />
         </SettingsSection>
       )}
     </>
@@ -864,17 +910,22 @@ function useAiModelActions(p: ReturnType<typeof useAiDraftPersistence>) {
     // Refetch even on failure so the chip shows the stored outcome.
     onSettled: () => client.invalidateQueries({ queryKey: ['ai-settings'] }),
   });
+  // Sizes from the last native-size check; a reduced-size verification does not report them, so they are kept here.
+  const [embeddingSizes, setEmbeddingSizes] = useState<EmbeddingSizes | null>(null);
   const draftProbe = useMutation({
     mutationFn: ({
       role,
       mapping,
       capability,
       provider,
+      requested,
     }: {
       role: DefaultSlot;
       mapping: Mapping;
       capability: string;
       provider: ProviderRead | undefined;
+      /** Size to request and verify; null or omitted asks for the native size. */
+      requested?: number | null;
     }) =>
       apiRequest<Capability>('/api/v1/settings/models/draft-test', {
         method: 'POST',
@@ -888,28 +939,112 @@ function useAiModelActions(p: ReturnType<typeof useAiDraftPersistence>) {
           model: mapping.model,
           version: mapping.version,
           capability,
+          requested_dimensions: requested ?? undefined,
         }),
       }),
-    // A supported embeddings probe records the vector size on the embedding default draft.
-    onSuccess: (data, { role, mapping }) => {
-      if (data.capability === 'embeddings' && data.result === 'supported' && typeof data.dimensions === 'number')
-        setDraft((current) => {
-          const from = current ?? query.data; // Ignore a late probe for a model the owner has since replaced.
-          const picked = from?.defaults?.[role];
-          return from && picked?.model === mapping.model
-            ? { ...from, defaults: { ...from.defaults, [role]: { ...picked, dimensions: data.dimensions } } }
-            : current;
+    // A supported embeddings probe records the vector size on the embedding default draft. The draft is written only
+    // when the probe checked the size the draft holds; a native-size check must not overwrite a reduced pick.
+    onSuccess: (data, { role, mapping, requested }) => {
+      if (data.capability !== 'embeddings' || data.result !== 'supported' || typeof data.dimensions !== 'number') return;
+      if (data.dimension_options)
+        setEmbeddingSizes({
+          model: mapping.model,
+          provider_id: mapping.provider_id ?? null,
+          native: data.native_dimensions ?? data.dimensions,
+          options: data.dimension_options,
         });
+      setDraft((current) => {
+        const from = current ?? query.data; // Ignore a late probe for a model the owner has since replaced.
+        const picked = from?.defaults?.[role];
+        const checkedSize = requested ?? null;
+        return from && picked?.model === mapping.model && (picked.requested_dimensions ?? null) === checkedSize
+          ? {
+              ...from,
+              defaults: {
+                ...from.defaults,
+                [role]: { ...picked, dimensions: data.dimensions, requested_dimensions: data.requested_dimensions ?? null },
+              },
+            }
+          : current;
+      });
     },
   });
   const { testModel, setDetail, finishTest } = useAiModelTest(p, savedIds);
 
-  return { ...p, savedIds, discover, browseOpenRouter, embeddingProbe, draftProbe, testModel, setDetail, finishTest };
+  return {
+    ...p,
+    savedIds,
+    discover,
+    browseOpenRouter,
+    embeddingProbe,
+    draftProbe,
+    embeddingSizes,
+    testModel,
+    setDetail,
+    finishTest,
+  };
+}
+
+/**
+ * Vector-size controls for the embedding default: the size report that matches the chosen model and provider, a pick
+ * that writes the size into the draft and verifies it with a draft probe, and a native-size re-check.
+ * @param args.saved Persisted AI settings; supplies the providers a probe needs.
+ * @param args.defaults Current draft defaults.
+ * @param args.embeddingSizes Last size report from a probe, or null.
+ * @param args.set Applies a partial update to the draft.
+ * @param args.draftProbe Mutation that runs the draft capability probe.
+ */
+function embeddingSizeControls({
+  saved,
+  defaults,
+  embeddingSizes,
+  set,
+  draftProbe,
+}: {
+  saved: AISettings;
+  defaults: Defaults;
+  embeddingSizes: EmbeddingSizes | null;
+  set: (patch: Partial<AISettings>) => void;
+  draftProbe: Pick<ReturnType<typeof useAiModelActions>, 'draftProbe'>['draftProbe'];
+}) {
+  const embeddingMapping = defaults.embedding;
+  const embeddingProvider = saved.providers.find((item) => item.id === embeddingMapping?.provider_id);
+  // Sizes belong to one model and provider; a report for an earlier choice is not offered for this one.
+  const sizesForEmbedding =
+    embeddingSizes &&
+    embeddingMapping &&
+    embeddingSizes.model === embeddingMapping.model &&
+    embeddingSizes.provider_id === (embeddingMapping.provider_id ?? null)
+      ? embeddingSizes
+      : null;
+  /**
+   * Picks a vector size for the embedding default and verifies it with a draft probe, which writes the verified size
+   * into the draft on success. The native size is requested as null, so the probe confirms the default too.
+   * @param size The chosen size; equal to the native size, the default is saved without a requested size.
+   */
+  const pickEmbeddingSize = (size: number) => {
+    if (!embeddingMapping || !embeddingProvider) return;
+    const requested = size === sizesForEmbedding?.native ? null : size;
+    set({ defaults: { ...defaults, embedding: { ...embeddingMapping, dimensions: null, requested_dimensions: requested } } });
+    draftProbe.mutate({ role: 'embedding', mapping: embeddingMapping, capability: 'embeddings', provider: embeddingProvider, requested });
+  };
+  /** Re-checks the native size of the current embedding model, so the picker can list sizes again after a reload. */
+  const recheckEmbedding = () => {
+    if (!embeddingMapping || !embeddingProvider) return;
+    draftProbe.mutate({
+      role: 'embedding',
+      mapping: embeddingMapping,
+      capability: 'embeddings',
+      provider: embeddingProvider,
+      requested: null,
+    });
+  };
+  return { sizesForEmbedding, pickEmbeddingSize, recheckEmbedding };
 }
 
 /** Derives the loaded-settings view model: draft patchers, defaults pickers, capability status and embedding state. */
 function buildAiSettingsView(p: ReturnType<typeof useAiModelActions>, saved: NonNullable<ReturnType<typeof useAiModelActions>['saved']>) {
-  const { t, query, save, setDraft, setSecrets, setDiscoverError, setRestoredSecret, discover, draftProbe } = p;
+  const { t, query, save, setDraft, setSecrets, setDiscoverError, setRestoredSecret, discover, draftProbe, embeddingSizes } = p;
   /** Applies a partial update to the AI settings draft. */
   const set = (patch: Partial<AISettings>) => setDraft({ ...saved, ...patch });
   /** Merges a partial privacy update into the current AI settings draft. */
@@ -962,9 +1097,13 @@ function buildAiSettingsView(p: ReturnType<typeof useAiModelActions>, saved: Non
     Object.hasOwn(CAPABILITY_KEYS, kind) ? t(CAPABILITY_KEYS[kind as keyof typeof CAPABILITY_KEYS]) : kind;
   // The backend requires embedding dimensions, so a chosen embedding model blocks Save until its probe supplies them.
   const embeddingStatus = embeddingProbeStatus(embeddingMapping, draftProbe.isPending);
-  const savedDimensions = query.data?.defaults?.embedding?.dimensions ?? null;
-  const embeddingDimsChanged =
-    embeddingMapping?.dimensions != null && savedDimensions != null && embeddingMapping.dimensions !== savedDimensions;
+  const { sizesForEmbedding, pickEmbeddingSize, recheckEmbedding } = embeddingSizeControls({
+    saved,
+    defaults,
+    embeddingSizes,
+    set,
+    draftProbe,
+  });
   /** Applies a models-list edit: fills empty defaults for new Chat models and clears defaults whose model was removed. */
   const changeModels = (providers: ProviderRead[]) =>
     set({ providers, defaults: pruneDefaults(saved.providers, providers, autoFillDefaults(saved.providers, providers, defaults)) });
@@ -979,7 +1118,12 @@ function buildAiSettingsView(p: ReturnType<typeof useAiModelActions>, saved: Non
     // The output limit follows the role to another non-hosted provider but is cleared when the new one is a hosted cloud.
     const mapping: Mapping | null =
       withEffort && provider && llmRoles.includes(role) ? carryMaxTokens(withEffort, defaults[role], provider) : withEffort;
-    set({ defaults: { ...defaults, [role]: mapping && role === 'embedding' ? { ...mapping, dimensions: null } : mapping } });
+    set({
+      defaults: {
+        ...defaults,
+        [role]: mapping && role === 'embedding' ? { ...mapping, dimensions: null, requested_dimensions: null } : mapping,
+      },
+    });
     if (role === 'embedding' && mapping && provider) draftProbe.mutate({ role, mapping, capability: 'embeddings', provider });
   };
   /** Sets or clears (null) one LLM role's optional output-token limit on the current draft. */
@@ -1006,8 +1150,10 @@ function buildAiSettingsView(p: ReturnType<typeof useAiModelActions>, saved: Non
     cancelChanges,
     capabilityLabel,
     embeddingStatus,
-    savedDimensions,
-    embeddingDimsChanged,
+    embeddingSizes: sizesForEmbedding,
+    draftProbe,
+    pickEmbeddingSize,
+    recheckEmbedding,
     changeModels,
     pickDefault,
     pickMaxTokens,

@@ -14,6 +14,7 @@ Conventions
   the version never includes the collection clock.
 """
 
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ class JsonFeed:
 
     ``url`` is a fixed https URL or a function of the collection instant (date-addressed endpoints).
     ``summary`` is a tuple of ``(label, path)`` pairs rendered as ``Label: value`` lines.
+    ``fields`` is a tuple of ``(source_field_key, path)`` pairs stored as finite floats in ``source_fields``.
     """
 
     provider: str
@@ -72,6 +74,7 @@ class JsonFeed:
         str, ...
     ] = ()  # non-content pages (Main_Page, Special:...) that top lists include
     accept: str = "application/json"
+    fields: tuple[tuple[str, str], ...] = ()  # numeric source fields (queryable as SQL attributes)
 
 
 def _get(node: Any, path: str) -> Any:
@@ -125,12 +128,32 @@ def _item_time(feed: JsonFeed, item: Any, collected_at: datetime) -> datetime | 
     return parse_when(raw, collected_at)
 
 
+# Mirrors the knowledge validator's inclusive bounds for numeric source fields (modules/knowledge
+# documents/_provider_fields.py `_FLOAT_BOUNDS`). Cross-module private import is forbidden, so keep these in
+# sync. A value outside them would fail the whole record at validation, so it is dropped here instead.
+_FIELD_BOUNDS: dict[str, tuple[float, float]] = {
+    "magnitude": (-2.0, 10.0),
+    "depth_km": (-10.0, 800.0),
+}
+
+
+def _in_field_bounds(key: str, value: float) -> bool:
+    """Return True when ``value`` is inside the validator bounds for ``key`` (or ``key`` is unbounded).
+
+    Pure. Used by ``map_json_feed`` to skip only the out-of-range field so the rest of the record survives.
+    """
+    bounds = _FIELD_BOUNDS.get(key)
+    return bounds is None or bounds[0] <= value <= bounds[1]
+
+
 def map_json_feed(feed: JsonFeed, body: bytes, collected_at: datetime) -> list[IngestionRecord]:
     """Map one fetched JSON body to deduped news-shaped records (<= ``MAX_ROWS_SCANNED``), newest first.
 
     Raises ``ProviderPayloadError``: oversize or non-JSON body, item path missing or not a list, or no
     usable item (kind ``incomplete``). Malformed individual items are skipped; coverage is always
     ``returned_snapshot`` and the cap is applied by the caller. Pure; identity is the declared id parts, not list position.
+    ``feed.fields`` values are stored only when a finite non-bool number; they are excluded from the content
+    version, so existing rows keep their provenance until their content changes.
     """
     rows = _get(decode_json(body), feed.items)  # decode_json enforces the 2 MiB body bound
     if not isinstance(rows, list) or len(rows) > MAX_ROWS_SCANNED:
@@ -174,6 +197,12 @@ def map_json_feed(feed: JsonFeed, body: bytes, collected_at: datetime) -> list[I
         ):
             if value:
                 fields[key] = value
+        for key, path in feed.fields:
+            number = _get(item, path)
+            # decode_json yields Decimal for JSON numbers; bool is an int subclass and must not pass
+            if type(number) in (int, float, Decimal) and math.isfinite(number):
+                if _in_field_bounds(key, float(number)):
+                    fields[key] = float(number)
         record = _record(
             provider=feed.provider,
             identity=identity,
@@ -327,6 +356,7 @@ JSON_FEEDS: dict[str, JsonFeed] = {
             ("id",),
             ("properties.flynn_region",),
             (("Magnitude", "properties.mag"), ("Depth (km)", "properties.depth")),
+            fields=(("magnitude", "properties.mag"), ("depth_km", "properties.depth")),
             time="properties.time",
             lonlat=("properties.lon", "properties.lat"),
         ),

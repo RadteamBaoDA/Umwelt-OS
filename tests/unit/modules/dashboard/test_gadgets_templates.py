@@ -107,7 +107,12 @@ async def test_preset_apply_validates_slot_sources(monkeypatch: pytest.MonkeyPat
     patch_split(monkeypatch, "modules.dashboard", "_lock_owner_creation_quota", noop)
     patch_split(monkeypatch, "modules.dashboard", "_lock_selected_sources", noop)
     patch_split(monkeypatch, "modules.dashboard", "_validate_selected_sources", fake_validate)
-    payload = SimpleNamespace(slot_sources={slot.slot_id: [uuid4()]}, target_dashboard_id=None)
+    payload = SimpleNamespace(
+        slot_sources={slot.slot_id: [uuid4()]},
+        auto_source_ids=[],
+        auto_slot_labels={},
+        target_dashboard_id=None,
+    )
     with pytest.raises(ValueError, match="incompatible"):
         await public.apply_preset(
             None, preset.id, payload, scope=None, multi_workspace_enabled=False

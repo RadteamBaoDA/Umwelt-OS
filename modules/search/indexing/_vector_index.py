@@ -9,10 +9,23 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 from core.database import direct_engine
 from core.workspaces.schemas import Scope
 from modules.knowledge.documents import public as documents
-from modules.search.indexing._common import MAX_VECTOR_DIMENSIONS
+from modules.search.indexing._common import (
+    MAX_VECTOR_DIMENSIONS,
+    VectorTier,
+    vector_expression,
+    vector_tier,
+)
 from modules.search.models import IndexGeneration
 
 logger = logging.getLogger("modules.search.indexing")
+
+# Operator class per tier. ``vector`` and ``halfvec`` keep their pre-tier names so existing
+# ``vector`` indexes still match; ``bit`` uses Hamming distance on the binary quantization.
+_OPCLASS: dict[VectorTier, str] = {
+    "vector": "vector_cosine_ops",
+    "halfvec": "halfvec_cosine_ops",
+    "bit": "bit_hamming_ops",
+}
 
 
 def vector_index_name(generation_id: UUID) -> str:
@@ -23,17 +36,21 @@ def vector_index_name(generation_id: UUID) -> str:
 def vector_index_statements(generation_id: UUID, dimensions: int) -> tuple[str, str]:
     """Return ``(drop_invalid_leftover, create_concurrently)`` SQL for one generation's HNSW index.
 
-    Identifier and dimensions originate from a UUID and a bounded integer (validated here), never from
-    request text, so f-string interpolation is safe. The partial predicate matches ``_vector_ids`` so the
-    planner can prove it.
+    The expression and operator class come from ``vector_tier`` and ``vector_expression``, the same
+    helpers ``_vector_ids`` uses, so the query's ORDER BY matches this index. Identifier and dimensions
+    originate from a UUID and a bounded integer (validated by ``vector_tier``), never from request text,
+    so f-string interpolation is safe. The partial predicate matches ``_vector_ids`` so the planner can
+    prove it.
+
+    Raises:
+        ValueError: ``dimensions`` is outside ``1..MAX_VECTOR_DIMENSIONS``.
     """
-    if not 1 <= dimensions <= MAX_VECTOR_DIMENSIONS:
-        raise ValueError("Invalid generation dimensions")
+    tier = vector_tier(dimensions)
     name = vector_index_name(generation_id)
     drop = f"DROP INDEX CONCURRENTLY IF EXISTS {name}"
     create = (
         f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON search_index_items "
-        f"USING hnsw ((embedding::vector({dimensions})) vector_cosine_ops) "
+        f"USING hnsw (({vector_expression(tier, dimensions)}) {_OPCLASS[tier]}) "
         f"WHERE generation_id = '{generation_id}' AND status = 'succeeded'"
     )
     return drop, create
@@ -141,6 +158,24 @@ def async_engine_for_session(session: AsyncSession) -> AsyncEngine:
     raise TypeError("Concurrent index build requires an AsyncEngine-bound session")
 
 
+async def vector_index_is_valid(session: AsyncSession, generation_id: UUID) -> bool:
+    """Return True when the generation's HNSW index exists and is usable (``indisvalid`` and ``indisready``).
+
+    An index still being built by ``CREATE INDEX CONCURRENTLY`` or left invalid by a failed build
+    counts as not valid. Read-only; runs in the caller's transaction and takes no locks.
+    """
+    row = (
+        await session.execute(
+            text(
+                "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = :name AND i.indisvalid AND i.indisready"
+            ),
+            {"name": vector_index_name(generation_id)},
+        )
+    ).first()
+    return row is not None
+
+
 async def activate_generation(
     session: AsyncSession,
     generation: IndexGeneration,
@@ -149,10 +184,10 @@ async def activate_generation(
 ) -> None:
     """Retire only the admitted workspace's active predecessor and mark ``generation`` active.
 
-    The generation's HNSW index must already exist: it is built before this call by
-    ``build_vector_index_concurrently`` (``CREATE INDEX CONCURRENTLY`` cannot run inside this transaction
-    and a transactional build would block writes to ``search_index_items``). Locks the predecessor row
-    ``FOR UPDATE`` inside the caller's transaction; the caller commits.
+    The generation's HNSW index must already exist and be valid (see ``vector_index_is_valid``). It is
+    built by the ``index_pending_chunks`` cron job after the heavy slot is released, never inside the
+    slot's transaction: ``CREATE INDEX CONCURRENTLY`` would wait on that same transaction. Locks the
+    predecessor row ``FOR UPDATE`` inside the caller's transaction; the caller commits.
     """
     if generation.dimensions is None or not 1 <= generation.dimensions <= MAX_VECTOR_DIMENSIONS:
         raise ValueError("Invalid generation dimensions")

@@ -102,3 +102,25 @@ async def test_throttled_evidence_upsert_is_guarded_and_keyed_by_capability() ->
     assert "IS DISTINCT FROM" not in str(
         session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
     )
+
+
+@pytest.mark.asyncio
+async def test_embedding_identity_ignores_other_roles_but_tracks_embedding_space() -> None:
+    emb = {"model": "e1", "version": "1", "destination": "remote", "provider_id": "main"}
+    with_emb = {**_DEFAULTS, "embedding": emb}
+    base = await _cfg(defaults=with_emb)
+    chat_changed = await _cfg(defaults={**with_emb, "chat": {**_DEFAULTS["chat"], "model": "m2"}})
+    assert chat_changed.embedding_identity == base.embedding_identity
+    assert chat_changed.model_identity != base.model_identity
+    for field, value in (
+        ("model", "e2"),
+        ("version", "2"),
+        ("dimensions", 1024),
+        ("requested_dimensions", 512),
+    ):
+        changed = await _cfg(defaults={**with_emb, "embedding": {**emb, field: value}})
+        assert changed.embedding_identity != base.embedding_identity, field
+    other_key = {"main": {**_PROVIDERS["main"], "key_ciphertext": _enc("k2")}}
+    assert (await _cfg(defaults=with_emb, providers=other_key)).embedding_identity != (
+        base.embedding_identity
+    )

@@ -23,6 +23,7 @@ from modules.search.indexing._common import (
     _admit,
     _commit_index_change,
     _index_projection,
+    _rate_limited,
     _vector_literal,
     eligible_chunks,
     embedding_values,
@@ -128,7 +129,8 @@ async def _claim_chunk_batch(ctx: _RunContext, state: _RunState, limit: int) -> 
     list means the loop must stop (denial, Search disabled, generation gone, nothing above the keyset, or
     nothing pending, in which case ``state.idle``/finalize apply exactly as for a single claim). Creates
     the missing ``SearchIndexItem`` rows in one flush, advances ``state.last_chunk`` to the batch's last
-    id and publishes only the queued->running transition.
+    id and publishes only the queued->running transition. A finalize that defers the HNSW build sets
+    ``state.pending_build`` (see ``_finalize_exhausted_generation``).
     """
     async with ctx.factory() as session:
         try:
@@ -192,7 +194,9 @@ async def _claim_chunk_batch(ctx: _RunContext, state: _RunState, limit: int) -> 
                 await session.rollback()
                 state.idle = True
             else:
-                await _finalize_exhausted_generation(session, ctx, generation, before, access_fence)
+                state.pending_build = await _finalize_exhausted_generation(
+                    session, ctx, generation, before, access_fence
+                )
             return []
         state.last_chunk = rows[-1][0]
         known = await _ensure_index_items(session, ctx, rows)
@@ -297,6 +301,7 @@ async def _embed_chunk_batch(
         ctx.original.mapping,
         ctx.original.policy,
         [chunk.content for chunk in chunks],
+        before_send=recheck_send,
     )
     vectors, returned_model = embedding_batch_values(response, len(chunks), chunks[0].dimensions)
     return _EmbeddedBatch(chunks, kept, vectors, returned_model)
@@ -472,8 +477,9 @@ async def _process_claimed_batch(
 
     Authority changes and 401/403/404/409 admission denials stop (items stay pending). A stale Source or a
     malformed response degrades to the per-chunk path for this batch only, so one bad chunk cannot fail
-    its neighbours. Gateway/Redis errors fail every item of the batch (as the per-chunk path would, one
-    request at a time); other errors propagate.
+    its neighbours. A provider rate limit or open breaker stops the run with the items left pending, so
+    the next pass resumes this generation instead of failing the corpus. Other gateway/Redis errors fail
+    every item of the batch (as the per-chunk path would, one request at a time); other errors propagate.
     """
     survivors = list(
         claimed
@@ -497,7 +503,9 @@ async def _process_claimed_batch(
             return True
     except ValueError:
         pass  # malformed response or dimension drift: isolate the offender chunk by chunk below
-    except (ModelGatewayError, RedisError):
+    except (ModelGatewayError, RedisError) as exc:
+        if _rate_limited(exc):
+            return False  # items stay pending; the next pass resumes this generation
         await _fail_batch(ctx, claimed)
         return True
     for (

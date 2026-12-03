@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from modules.search import public
+from modules.search import indexing, public
 from modules.search.schemas import SearchRequest
 
 
@@ -59,3 +59,74 @@ async def test_vector_query_rejects_non_uuid_generation() -> None:
             [0.1],
             workspace_id=uuid4(),  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dimensions", "cast"),
+    [(1536, "vector"), (2000, "vector"), (3072, "halfvec")],
+)
+async def test_vector_and_halfvec_tiers_use_the_index_cast_and_ef_search_100(
+    dimensions: int, cast: str
+) -> None:
+    gen = SimpleNamespace(id=uuid4(), dimensions=dimensions)
+    session = _Session()
+    await public._vector_ids(
+        session,
+        SearchRequest(query="q"),
+        gen,
+        [0.1, 0.2, 0.3],
+        workspace_id=uuid4(),  # type: ignore[arg-type]
+    )
+    sql = session.queries[0]
+    distance = f"i.embedding::{cast}({dimensions}) <=> CAST(:embedding AS {cast}({dimensions}))"
+    # Inner select list and inner ORDER BY must both use the index expression.
+    assert sql.count(distance) == 2
+    assert sql.rstrip().endswith("ORDER BY t.dist, t.chunk_id")
+    assert any("hnsw.ef_search = 100" in s for s in session.executed)
+    assert "candidates" not in session.params
+
+
+@pytest.mark.asyncio
+async def test_bit_tier_reranks_hamming_candidates_by_exact_cosine() -> None:
+    gen = SimpleNamespace(id=uuid4(), dimensions=4096)
+    session = _Session()
+    await public._vector_ids(
+        session,
+        SearchRequest(query="q"),
+        gen,
+        [0.1, 0.2, 0.3],
+        workspace_id=uuid4(),  # type: ignore[arg-type]
+    )
+    sql = session.queries[0]
+    assert (
+        "ORDER BY binary_quantize(i.embedding)::bit(4096) <~> "
+        "binary_quantize(CAST(:embedding AS vector(4096)))"
+    ) in sql
+    assert "q.embedding::vector(4096) <=> CAST(:embedding AS vector(4096)) AS dist" in sql
+    assert f"i.generation_id = '{gen.id}'" in sql
+    assert session.params["candidates"] == 2000
+    assert session.params["limit"] == 500
+    assert sql.rstrip().endswith("ORDER BY t.dist, t.chunk_id")
+    assert any("hnsw.ef_search = 1000" in s for s in session.executed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dimensions", [1536, 2000, 3072, 4096])
+async def test_query_expression_is_the_index_expression_for_every_tier(dimensions: int) -> None:
+    """The planner can use the partial HNSW index only if both sides spell the same expression."""
+    generation_id = uuid4()
+    gen = SimpleNamespace(id=generation_id, dimensions=dimensions)
+    session = _Session()
+    await public._vector_ids(
+        session,
+        SearchRequest(query="q"),
+        gen,
+        [0.1, 0.2, 0.3],
+        workspace_id=uuid4(),  # type: ignore[arg-type]
+    )
+    tier = indexing.vector_tier(dimensions)
+    indexed = indexing.vector_expression(tier, dimensions)
+    create = indexing.vector_index_statements(generation_id, dimensions)[1]
+    assert f"(({indexed}) " in create
+    assert indexing.vector_expression(tier, dimensions, "i.embedding") in session.queries[0]

@@ -402,19 +402,37 @@ class LayoutReplace(StrictConfiguration):
 
 
 class PresetPreviewRequest(StrictConfiguration):
-    """Describe an owner-selected source mapping and optional preview target."""
+    """Describe an owner-selected source mapping and optional preview target.
+
+    ``auto_source_ids`` is the only source input of the ``auto`` preset and cannot be combined with
+    ``slot_sources``; static presets reject it. Both rules are enforced in ``_presets._resolve_preset``.
+    """
 
     slot_sources: dict[str, Annotated[list[UUID], Field(max_length=32)]] = Field(
         default_factory=dict, max_length=16
     )
+    auto_source_ids: list[UUID] = Field(default_factory=list, max_length=64)
+    # Localized gadget labels keyed by data shape (e.g. "news"); used only by the auto preset.
+    # Keys must be known shapes and values are stripped then non-blank; the shape check lives in
+    # gadgets.build_auto_preset because this module cannot import the gadget catalog (import cycle).
+    auto_slot_labels: dict[
+        Annotated[str, Field(max_length=32)],
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)],
+    ] = Field(default_factory=dict, max_length=16)
     target_dashboard_id: UUID | None = None
 
     @model_validator(mode="after")
     def ensure_unique_slot_sources(self) -> "PresetPreviewRequest":
-        """Reject duplicate source mappings so preset previews remain canonical and bounded."""
+        """Reject duplicate source mappings so preset previews remain canonical and bounded.
+
+        Checks each slot's ids and the auto id list for repeats. Raises ``ValueError``, which
+        pydantic reports as a 422 validation error.
+        """
         for slot_id, source_ids in self.slot_sources.items():
             if len(source_ids) != len(set(source_ids)):
                 raise ValueError(f"slot {slot_id} must contain distinct source IDs")
+        if len(self.auto_source_ids) != len(set(self.auto_source_ids)):
+            raise ValueError("auto_source_ids must contain distinct source IDs")
         return self
 
 
@@ -423,6 +441,7 @@ class PresetApplyRequest(PresetPreviewRequest):
 
     preview_fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
     mode: Literal["create", "replace", "append"] = "create"
+    # Dashboard name on create, group name on append (preset label if omitted); replace renames.
     name: Name | None = None
     expected_revision: Revision | None = None
     replace_confirmed: StrictBool = False
@@ -736,6 +755,8 @@ class PresetSlotPreview(StrictConfiguration):
 
     slot_id: str
     renderer: str
+    # Gadget title the slot will get (None: the renderer's display name); part of the preview fingerprint.
+    label: str | None = None
     source_ids: list[UUID]
     scope: dict[str, object]
     filters: dict[str, object]
@@ -778,6 +799,7 @@ class PresetPreviewRead(StrictConfiguration):
     target_dashboard_id: UUID | None
     target_revision: Revision | None
     layouts: PresetLayoutsRead
+    unplaced_source_ids: list[UUID] = Field(default_factory=list)
     preview_fingerprint: str
 
 

@@ -37,6 +37,8 @@ interface SwitcherProps {
   onRename: () => void;
   onDelete: () => void;
   onOpenPresets: () => void;
+  /** True while unsaved layout edits exist: applying a preset would drop them, so the presets entry is disabled. */
+  applyLocked?: boolean;
 }
 
 /**
@@ -104,7 +106,12 @@ export function DashboardSwitcher(props: SwitcherProps) {
         {!isAdminViewer && <DropdownMenuSeparator />}
 
         {!isAdminViewer && (
-          <DropdownMenuItem disabled={layoutOperationPending} onClick={props.onOpenPresets} className="text-xs gap-2">
+          <DropdownMenuItem
+            disabled={layoutOperationPending || props.applyLocked}
+            title={props.applyLocked ? t('dirtyWarning.title') : undefined}
+            onClick={props.onOpenPresets}
+            className="text-xs gap-2"
+          >
             <Sparkles className="w-3.5 h-3.5 text-muted-foreground" />
             <span>{t('presets.label')}</span>
           </DropdownMenuItem>
@@ -141,13 +148,25 @@ export function DensityToggle() {
 }
 
 /**
- * Header ⋯ menu grouping the secondary dashboard settings: the density switch for everyone and "Manage topics"
- * for workspace owners only (`onOpenManagement` is the only owner-gated action it triggers).
+ * Header ⋯ menu grouping the secondary dashboard settings: the density switch for everyone, plus "Bulk add" and
+ * "Manage topics" for workspace owners only.
  *
- * @param props.isOwner Shows the Manage topics entry when true.
+ * @param props.isOwner Shows the owner-only entries when true.
  * @param props.onOpenManagement Opens the topics and highlights management dialog.
+ * @param props.onBulkAdd Opens the bulk-add starter wizard against the active dashboard; the entry is hidden without it.
+ * @param props.bulkAddLocked Disables the bulk-add entry (with an unsaved-changes hint) while layout edits are unsaved.
  */
-export function HeaderMoreMenu({ isOwner, onOpenManagement }: { isOwner: boolean; onOpenManagement: () => void }) {
+export function HeaderMoreMenu({
+  isOwner,
+  onOpenManagement,
+  onBulkAdd,
+  bulkAddLocked,
+}: {
+  isOwner: boolean;
+  onOpenManagement: () => void;
+  onBulkAdd?: () => void;
+  bulkAddLocked?: boolean;
+}) {
   const t = useTranslations('dashboard');
   return (
     <DropdownMenu>
@@ -161,6 +180,16 @@ export function HeaderMoreMenu({ isOwner, onOpenManagement }: { isOwner: boolean
         {isOwner && (
           <>
             <DropdownMenuSeparator />
+            {onBulkAdd && (
+              <DropdownMenuItem
+                onSelect={onBulkAdd}
+                disabled={bulkAddLocked}
+                title={bulkAddLocked ? t('dirtyWarning.title') : undefined}
+                className="gap-2 text-xs"
+              >
+                <span>{t('bulkAdd')}</span>
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onSelect={onOpenManagement} className="gap-2 text-xs">
               <span>{t('manage.topicsAndHighlights')}</span>
             </DropdownMenuItem>
@@ -184,6 +213,10 @@ interface HeaderProps extends SwitcherProps {
   /** Terminal-skin header shortcut: enters edit mode and opens the Add gadget dialog. */
   onAddGadget: () => void;
   onOpenManagement: () => void;
+  /** Opens the bulk-add starter wizard; omit to hide the menu entry. */
+  onBulkAdd?: () => void;
+  /** True while unsaved layout edits exist; disables the preset and bulk-add entries that would replace them. */
+  applyLocked?: boolean;
 }
 
 /** Returns the app shell's statusline slot element, or null when no shell footer is mounted. */
@@ -228,7 +261,12 @@ export function DashboardHeader(props: HeaderProps) {
         {greeting && <div className="dash-greeting">{greeting}</div>}
         <StatuslineSummary summary={summary} />
       </div>
-      <HeaderMoreMenu isOwner={isOwner} onOpenManagement={props.onOpenManagement} />
+      <HeaderMoreMenu
+        isOwner={isOwner}
+        onOpenManagement={props.onOpenManagement}
+        onBulkAdd={props.onBulkAdd}
+        bulkAddLocked={props.applyLocked}
+      />
       {!isAdminViewer && (
         <Button
           type="button"

@@ -176,6 +176,24 @@ describe('DashboardPage layout session', () => {
     expect(screen.getByTestId('editor')).toHaveTextContent('dirty=true');
   });
 
+  it('disables bulk add and presets while layout edits are unsaved, and re-enables them once clean', async () => {
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByTestId('grid');
+    await user.click(screen.getByRole('button', { name: getCatalog('en-us', 'dashboard').toggleEdit }));
+    await user.click(screen.getByText('move-a'));
+    await user.click(screen.getByRole('button', { name: 'More dashboard actions' }));
+    expect(screen.getByRole('menuitem', { name: 'Bulk add' })).toHaveAttribute('aria-disabled', 'true');
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: getCatalog('en-us', 'dashboard').switchDashboard }));
+    expect(screen.getAllByRole('menuitem').at(-1)).toHaveTextContent('Presets');
+    expect(screen.getAllByRole('menuitem').at(-1)).toHaveAttribute('aria-disabled', 'true');
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByText('undo'));
+    await user.click(screen.getByRole('button', { name: 'More dashboard actions' }));
+    expect(screen.getByRole('menuitem', { name: 'Bulk add' })).not.toHaveAttribute('aria-disabled', 'true');
+  });
+
   it('saves the captured desktop snapshot with the base revision and rebaselines on success', async () => {
     const user = userEvent.setup();
     const saved = dashboard();

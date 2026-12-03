@@ -1,4 +1,11 @@
-import { clampInterval, type BuiltinTypeOptions, type ConnectorConfig, type ConnectorCatalogEntry, type ScopedSourceSpec } from './api';
+import {
+  clampInterval,
+  type BuiltinSource,
+  type BuiltinTypeOptions,
+  type ConnectorConfig,
+  type ConnectorCatalogEntry,
+  type ScopedSourceSpec,
+} from './api';
 
 /** Edit-field ids (they select the `starter.field*` label) of the in-row editable value a pack item exposes (kept to the few values owners really change). */
 export type ItemEdit = 'vn_symbols' | 'job_keywords' | 'crypto_symbols' | 'github_repo' | 'arxiv_category' | 'weather';
@@ -20,12 +27,30 @@ export type ScopedPackItem = {
   edit?: ItemEdit;
 };
 export type PackItem = BuiltinPackItem | ScopedPackItem;
-export type StarterPackId = 'developer' | 'jobs' | 'crypto' | 'finance' | 'weather' | 'news' | 'media';
+
+/**
+ * Settings the bulk-add wizard applies to every row it creates. Every field is optional; an absent field means the
+ * server default. Which fields reach a given source is decided by the helpers below, not by the caller.
+ */
+export type SharedSettings = {
+  schedule_interval_minutes?: 15 | 30 | 60 | 360 | 1440;
+  max_items?: number;
+  include_keywords?: string[];
+  exclude_keywords?: string[];
+  max_age_days?: number;
+  graph_enabled?: boolean;
+  rag_index_enabled?: boolean;
+};
+
+export type StarterPackId =
+  'developer' | 'jobs' | 'crypto' | 'finance' | 'weather' | 'news' | 'media' | 'security' | 'hazards' | 'world' | 'science' | 'markets';
 export type StarterPack = {
   id: StarterPackId;
-  labelKey: `starter.pack${'Developer' | 'Jobs' | 'Crypto' | 'Finance' | 'Weather' | 'News' | 'Media'}`;
+  labelKey: `starter.pack${'Developer' | 'Jobs' | 'Crypto' | 'Finance' | 'Weather' | 'News' | 'Media' | 'Security' | 'Hazards' | 'World' | 'Science' | 'Markets'}`;
   items: PackItem[];
   guide?: 'linkedin';
+  /** Template defaults the wizard starts from; the user can change them before creating anything. */
+  shared?: SharedSettings;
 };
 
 /**
@@ -81,8 +106,6 @@ export const STARTER_PACKS: StarterPack[] = [
         intervalMinutes: 60,
         edit: 'github_repo',
       },
-      { id: 'nvd', kind: 'builtin', provider: 'nvd' },
-      { id: 'cisa_kev', kind: 'builtin', provider: 'cisa_kev' },
     ],
   },
   {
@@ -176,7 +199,111 @@ export const STARTER_PACKS: StarterPack[] = [
       { id: 'bbc_world', kind: 'builtin', provider: 'bbc_world' },
     ],
   },
+  {
+    id: 'security',
+    labelKey: 'starter.packSecurity',
+    shared: { schedule_interval_minutes: 60, max_items: 50 },
+    items: [
+      { id: 'nvd', kind: 'builtin', provider: 'nvd' },
+      { id: 'cisa_kev', kind: 'builtin', provider: 'cisa_kev' },
+    ],
+  },
+  {
+    id: 'hazards',
+    labelKey: 'starter.packHazards',
+    shared: { schedule_interval_minutes: 30 },
+    items: [
+      { id: 'usgs', kind: 'builtin', provider: 'usgs' },
+      { id: 'emsc_quakes', kind: 'builtin', provider: 'emsc_quakes' },
+      { id: 'gdacs_events', kind: 'builtin', provider: 'gdacs_events' },
+      { id: 'nws_alerts', kind: 'builtin', provider: 'nws_alerts' },
+    ],
+  },
+  {
+    id: 'world',
+    labelKey: 'starter.packWorld',
+    shared: { schedule_interval_minutes: 60, max_items: 30, max_age_days: 2 },
+    items: [
+      { id: 'aljazeera_world', kind: 'builtin', provider: 'aljazeera_world' },
+      { id: 'npr_news', kind: 'builtin', provider: 'npr_news' },
+    ],
+  },
+  {
+    id: 'science',
+    labelKey: 'starter.packScience',
+    shared: { schedule_interval_minutes: 360 },
+    items: [
+      { id: 'launch_library', kind: 'builtin', provider: 'launch_library' },
+      { id: 'nasa_eonet', kind: 'builtin', provider: 'nasa_eonet' },
+      { id: 'iss_position', kind: 'builtin', provider: 'iss_position' },
+      { id: 'noaa_kp', kind: 'builtin', provider: 'noaa_kp' },
+    ],
+  },
+  {
+    id: 'markets',
+    labelKey: 'starter.packMarkets',
+    shared: { schedule_interval_minutes: 360, max_items: 50 },
+    items: [
+      { id: 'ecb', kind: 'builtin', provider: 'ecb' },
+      { id: 'open_er_api', kind: 'builtin', provider: 'open_er_api' },
+      { id: 'oecd_cli', kind: 'builtin', provider: 'oecd_cli' },
+      { id: 'gdelt_economy', kind: 'builtin', provider: 'gdelt_economy' },
+    ],
+  },
 ];
+
+/**
+ * Built-in options the shared settings contribute to one built-in row. Filters (`max_items`, keywords, `max_age_days`)
+ * are kept only when the row lists them in `applicable_options`; graph and RAG flags always pass through. The interval
+ * is clamped to the provider floor and always applies, because the server lists the schedule for every built-in.
+ * Undefined `applicable_options` allows no filter (the same convention the built-in option form uses).
+ *
+ * @param shared Shared settings chosen for the bulk add; absent fields are not sent.
+ * @param row The built-in catalog row the options will be sent for.
+ * @returns Options to merge into the enable request; no keys for fields the row cannot take.
+ */
+export function sharedBuiltinOptions(shared: SharedSettings, row: BuiltinSource): BuiltinItemOptions & SharedSettings {
+  const allowed = new Set(row.applicable_options ?? []);
+  const out: BuiltinItemOptions & SharedSettings = {};
+  if (shared.schedule_interval_minutes !== undefined) out.schedule_interval_minutes = clampInterval(shared.schedule_interval_minutes, row);
+  if (allowed.has('max_items') && shared.max_items !== undefined) out.max_items = shared.max_items;
+  if (allowed.has('include_keywords') && shared.include_keywords) out.include_keywords = shared.include_keywords;
+  if (allowed.has('exclude_keywords') && shared.exclude_keywords) out.exclude_keywords = shared.exclude_keywords;
+  if (allowed.has('max_age_days') && shared.max_age_days !== undefined) out.max_age_days = shared.max_age_days;
+  if (shared.graph_enabled !== undefined) out.graph_enabled = shared.graph_enabled;
+  if (shared.rag_index_enabled !== undefined) out.rag_index_enabled = shared.rag_index_enabled;
+  return out;
+}
+
+/**
+ * Scoped-source configuration the shared settings contribute. Graph and RAG flags are never included: they are
+ * built-in enable options only.
+ *
+ * @param shared Shared settings chosen for the bulk add; absent fields are not sent.
+ * @param entry Catalog entry whose `min_interval_minutes` raises the interval to the provider floor; undefined uses the global floor.
+ * @returns Partial configuration to merge into a scoped source; empty when no shared field applies.
+ */
+export function sharedScopedConfig(shared: SharedSettings, entry: ConnectorCatalogEntry | undefined): Partial<ConnectorConfig> {
+  const out: Partial<ConnectorConfig> = {};
+  if (shared.schedule_interval_minutes !== undefined)
+    out.schedule_interval_minutes = clampInterval(shared.schedule_interval_minutes, entry);
+  if (shared.max_items !== undefined) out.max_items = shared.max_items;
+  if (shared.include_keywords !== undefined) out.include_keywords = shared.include_keywords;
+  if (shared.exclude_keywords !== undefined) out.exclude_keywords = shared.exclude_keywords;
+  if (shared.max_age_days !== undefined) out.max_age_days = shared.max_age_days;
+  return out;
+}
+
+/**
+ * Maps each listed built-in to a pick item for the free-form bulk add; the provider is the built-in id, so the item
+ * can be enabled without any template entry.
+ *
+ * @param builtins Built-in catalog rows as the server lists them (unlisted providers are already excluded).
+ * @returns One `builtin` item per row, in input order.
+ */
+export function freePickItems(builtins: BuiltinSource[]): BuiltinPackItem[] {
+  return builtins.map((row): BuiltinPackItem => ({ id: row.id, kind: 'builtin', provider: row.id }));
+}
 
 /** Splits comma/space separated codes into unique, upper-case terms. */
 function codes(text: string): string[] {

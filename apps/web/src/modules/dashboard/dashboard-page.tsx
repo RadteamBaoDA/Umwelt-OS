@@ -118,6 +118,7 @@ function ConnectedHeader({
   onOpenPresets,
   onAddGadget,
   onOpenManagement,
+  onBulkAdd,
 }: {
   data: PageData;
   ops: PageOps;
@@ -126,6 +127,7 @@ function ConnectedHeader({
   onOpenPresets: () => void;
   onAddGadget: () => void;
   onOpenManagement: () => void;
+  onBulkAdd: () => void;
 }) {
   const t = useTranslations('dashboard');
   const { isAdminViewer, isOwner } = useWorkspace();
@@ -170,6 +172,8 @@ function ConnectedHeader({
       }}
       onAddGadget={onAddGadget}
       onOpenManagement={onOpenManagement}
+      onBulkAdd={onBulkAdd}
+      applyLocked={session.isDirty}
     />
   );
 }
@@ -256,7 +260,8 @@ function StaleAndFooter({
 
 /**
  * Owns the preset-picker and Add-gadget intents: deep links (`preset`, `addTemplate`) open them, and leaving
- * edit mode drops any pending Add-gadget intent. Add deep links apply only to owners on an editable layout.
+ * edit mode drops any pending Add-gadget intent. Add deep links apply only to owners on an editable layout; the `preset`
+ * deep link is ignored while layout edits are unsaved (opening it would discard them).
  */
 function useDashboardIntents(session: PageOps['session'], activeDashboard: PageData['activeDashboard'], isOwner: boolean) {
   const [presetPickerOpen, setPresetPickerOpen] = useState(false);
@@ -276,6 +281,8 @@ function useDashboardIntents(session: PageOps['session'], activeDashboard: PageD
   useDashboardDeepLink({
     ready: Boolean(activeDashboard),
     onPreset: (id) => {
+      // Applying a preset resets the draft layout, so a deep link must not open the picker over unsaved edits.
+      if (session.isDirty) return;
       setPresetInitialId(id);
       setPresetPickerOpen(true);
     },
@@ -342,16 +349,27 @@ function useActivateCreatedGroup(
 }
 
 /** Starter-pack wizard whose runs refresh every source-backed query so first-run state and gadgets update. */
-function ConnectedStarterWizard({ onClose, onBuildDashboard }: { onClose: () => void; onBuildDashboard: () => void }) {
+function ConnectedStarterWizard({
+  onClose,
+  targetDashboard,
+  onDashboardApplied,
+}: {
+  onClose: () => void;
+  /** Active dashboard the gadget step may append to; omitted when there is none, which leaves new-dashboard mode only. */
+  targetDashboard?: { id: string; revision: number };
+  /** Opens the dashboard the gadgets were applied to; the owner's page selects it, so the wizard does not navigate itself. */
+  onDashboardApplied: (dashboardId: string) => void;
+}) {
   const queryClient = useQueryClient();
   return (
     <StarterPackWizard
+      targetDashboard={targetDashboard}
+      onDashboardApplied={onDashboardApplied}
       onClose={onClose}
       onChanged={() => {
         void queryClient.invalidateQueries({ queryKey: sourceKeys.list });
         void queryClient.invalidateQueries({ queryKey: dashboardKeys.sources });
       }}
-      onBuildDashboard={onBuildDashboard}
     />
   );
 }
@@ -530,7 +548,7 @@ function DashboardTabsArea({ data, ops, crud, intents, ui, isMobile, isTablet }:
             openAddInitially={openAddInitially}
             initialTemplateId={addDeepLink?.templateId}
             initialSourceId={addDeepLink?.sourceId}
-            onOpenPresets={() => setPresetPickerOpen(true)}
+            onOpenPresets={() => !session.isDirty && setPresetPickerOpen(true)}
             onAddGroup={session.isDirty ? undefined : () => crud.setGroupOpen(true)}
           />
         )}
@@ -549,8 +567,8 @@ function DashboardTabsArea({ data, ops, crud, intents, ui, isMobile, isTablet }:
             management.setTab('topics');
             management.setOpen(true);
           }}
-          onOpenStarterPacks={() => setStarterOpen(true)}
-          onOpenPresets={() => setPresetPickerOpen(true)}
+          onOpenStarterPacks={() => !session.isDirty && setStarterOpen(true)}
+          onOpenPresets={() => !session.isDirty && setPresetPickerOpen(true)}
           onCreateDashboard={() => crud.setCreateOpen(true)}
           onConfigureInstance={(inst) => {
             setConfiguringInstance(inst);
@@ -600,12 +618,16 @@ function DashboardOverlays({ data, session, crud, intents, ui, layoutOperationPe
       />
       {starterOpen && (
         <ConnectedStarterWizard
-          onClose={() => setStarterOpen(false)}
-          onBuildDashboard={() => {
-            setStarterOpen(false);
-            setPresetInitialId('monitor');
-            setPresetPickerOpen(true);
+          targetDashboard={activeDashboard ? { id: activeDashboard.id, revision: activeDashboard.revision } : undefined}
+          onDashboardApplied={(dashboardId) => {
+            // Appended gadgets keep the active dashboard id, so only a different dashboard needs a route change.
+            if (dashboardId === data.selectedDashboardId) return;
+            data.navigateToDashboard(dashboardId, true);
+            session.setActiveGroupId('');
+            session.setIsDirty(false);
+            session.setIsEditMode(false);
           }}
+          onClose={() => setStarterOpen(false)}
         />
       )}
       <DashboardCrudDialogs
@@ -672,13 +694,14 @@ export function DashboardPage({ dashboardId }: { dashboardId?: string }) {
         ops={ops}
         crud={crud}
         overview={Boolean(activeDashboard?.groups.find((group) => group.id === session.activeGroupId)?.is_overview)}
-        onOpenPresets={() => intents.setPresetPickerOpen(true)}
+        onOpenPresets={() => !ops.session.isDirty && intents.setPresetPickerOpen(true)}
         onAddGadget={() => {
           // Same path as the `addTemplate` deep link: edit mode plus the editor's initial-open intent.
           intents.setOpenAddInitially(true);
           ops.session.setIsEditMode(true);
         }}
         onOpenManagement={() => management.setOpen(true)}
+        onBulkAdd={() => !ops.session.isDirty && ui.setStarterOpen(true)}
       />
       <DashboardTabsArea data={data} ops={ops} crud={crud} intents={intents} ui={ui} isMobile={isMobile} isTablet={isTablet} />
       <DashboardOverlays

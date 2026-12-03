@@ -74,4 +74,6 @@ def test_monitor_map_slot_is_live_and_rejects_sources() -> None:
     assert gadgets.preset_slot_is_live(slot)
     assert "usgs" in gadgets.LIVE_MAP_DEFAULT_PROVIDERS
     with pytest.raises(ValueError, match="live map"):
-        gadgets.validate_preset_slot_sources("monitor", {"situation_map": [UUID(int=1)]})
+        gadgets.validate_preset_slot_sources(
+            gadgets.dashboard_preset("monitor"), {"situation_map": [UUID(int=1)]}
+        )

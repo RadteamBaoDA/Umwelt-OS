@@ -100,6 +100,7 @@
   "chart.observationCount": "{count, plural, one {# observation} other {# observations}}",
   "chart.rebasedNote": "Series use different units: showing % change since the start of the range.",
   "chart.tooManySeries": "Showing the first {max} series; narrow the symbols or sources to see the rest.",
+  "bulkAdd": "Bulk add",
   "manage.topicsAndHighlights": "Topics",
   "manage.topicsAndHighlightsDescription": "Manage the topics and rules that shape dashboard content.",
   "manage.topics": "Topics",

@@ -510,6 +510,12 @@ class HarnessContext:
         embedding configuration. This check deliberately uses embedding policy rather than the
         agent's tool/chat capability, and propagates cancellation so hybrid search cannot silently
         downgrade a cancelled run into a lexical answer.
+
+        ``config``/``mapping``/``policy`` and the live reread are always the CURRENT embedding
+        authority. When search serves a previous index generation the query is actually sent to that
+        generation's older provider, but this hook still checks consent for the current provider
+        only (stricter: both must be permitted); search itself and the gateway enforce the old
+        destination under the same live policy.
         """
         await self._run_snapshot()
         if self.remaining_active() <= 0:

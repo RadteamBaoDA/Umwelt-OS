@@ -273,3 +273,183 @@ def test_prior_answer_number_without_a_correction_cue_stays_unverified() -> None
     )
     report = check_grounding("The rate today is 25,000 VND.", [], known, has_citation=False)
     assert report.unverified == ("25,000",) and report.restated == ()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Cho 17–24/11 thì không có dữ liệu",  # day/month range prefix
+        "Only the window (November 20–24, 2026) matters",  # month-first day range with year
+        "Total 19,375 minutes of audio",  # grouped-thousands duration
+        "It lasted 13.5 days in total",  # decimal duration
+        "Range 2026-11-23..29 was empty",  # ISO date range
+    ],
+)
+def test_date_ranges_and_grouped_durations_leave_no_stray_numbers(text: str) -> None:
+    """Ranges and durations are elapsed spans, not claims: no fragment ("17", "24", "19", "13") is left."""
+    assert g.extract_numbers(text) == []
+
+
+def test_real_number_next_to_a_date_is_still_checked() -> None:
+    """Skipping date forms must not hide a data value that sits beside them."""
+    assert _unverified("price 24 USD on 20/11", _known({"rows": []})) == ["24"]
+
+
+def test_month_prefix_words_do_not_hide_real_numbers() -> None:
+    """Words that merely start like a month ("decreased", "market") keep their numbers checkable."""
+    from modules.chat import grounding as g
+
+    assert [n.raw for n in g.extract_numbers("Revenue decreased 12-15 percent.")] == ["12", "15"]
+    assert [n.raw for n in g.extract_numbers("The market 30-40 range held.")] == ["30", "40"]
+    assert g.extract_numbers("Held on Nov 16, 2026 and 16 November 2026.") == []
+
+
+def test_digits_inside_identifier_metrics_are_known() -> None:
+    """``temperature_2m`` makes "2 m" grounded; an unrelated "3 m" stays unverified."""
+    known = _known({"rows": [{"metric": "temperature_2m", "value": 31.4}]})
+    assert _unverified("The temperature at 2 m was 31.4 degrees.", known) == []
+    assert _unverified("The temperature at 3 m was 31.4 degrees.", known) == ["3 m"]
+
+
+def test_known_side_learns_number_glued_to_letter() -> None:
+    """Evidence "M4.7" makes 4.7 verifiable without making 47 known."""
+    known = _known(text="Earthquake M4.7 18 km")
+    assert _unverified("magnitude 4.7", known) == []
+    assert _unverified("magnitude 47", known) == ["47"]
+
+
+def test_bare_domain_digits_are_not_claims() -> None:
+    """A bare domain such as 163.com is skipped; plain decimals are still extracted."""
+    assert g.extract_numbers("trên 163.com với") == []
+    assert g.extract_numbers("giá 163.5 đô")
+    assert g.extract_numbers("4.7 [1]")
+
+
+def test_bare_domain_skip_is_linear_on_long_word_runs() -> None:
+    """A long word run with digits and no domain finishes fast (no catastrophic backtracking)."""
+    import time
+
+    start = time.perf_counter()
+    g.extract_numbers("a1" * 20000 + "!")
+    assert time.perf_counter() - start < 1.0
+
+
+def test_bare_doi_is_not_a_number() -> None:
+    """A DOI is an identifier: its '10.52793' prefix is not a data claim; real decimals still count."""
+    assert g.extract_numbers("DOI 10.52793/jscr.2027.8(1)-105 [1]") == []
+    assert [n.raw for n in g.extract_numbers("10.5 mm of rain")] == ["10.5"]
+    assert [n.raw for n in g.extract_numbers("ratio 10.52793")] == ["10.52793"]
+
+
+def test_doi_skip_is_linear_on_long_input() -> None:
+    """The DOI pattern is one fixed prefix plus one negated class: hostile long text stays fast."""
+    import time
+
+    text = "10." + "1" * 200_000 + " " + "10.1234/" * 20_000
+    start = time.perf_counter()
+    g.extract_numbers(text)
+    assert time.perf_counter() - start < 5.0
+
+
+def test_difference_from_question_threshold_is_derived() -> None:
+    """|data - threshold stated in the question| is a derived figure, not unverified."""
+    known = g.build_known(['{"rows":[{"value":159.06171}]}'], [], "cao hon 150 JPY?")
+    report = g.check_grounding(
+        "Dong nay vuot nguong 150 khoang 9,06 JPY [1].", [], known, has_citation=True
+    )
+    assert "9,06" in report.derived and report.count == 0
+
+
+def test_threshold_from_tool_args_is_an_anchor() -> None:
+    """A numeric threshold in the tool-call arguments anchors a difference too."""
+    known = g.build_known(
+        ['{"rows":[{"value":159.06171}]}'],
+        [],
+        "",
+        tool_args=['{"mode":"sql","threshold":150,"limit":5}'],
+    )
+    report = g.check_grounding("Vuot nguong khoang 9,06 JPY [1].", [], known, has_citation=True)
+    assert "9,06" in report.derived
+
+
+def test_limit_is_not_an_anchor() -> None:
+    """The row limit is bookkeeping, never a threshold: 159.06171 - 50 stays unverified."""
+    known = g.build_known(['{"rows":[{"value":159.06171}]}'], [], "", tool_args=['{"limit": 50}'])
+    report = g.check_grounding("Chenh lech 109,06 JPY [1].", [], known, has_citation=True)
+    assert "109,06" in report.unverified and report.derived == ()
+
+
+def test_low_precision_anchor_difference_not_derived() -> None:
+    """The precision gate still applies: a bare '15' (3% tolerance) is not derived from an anchor."""
+    known = g.build_known(['{"rows":[{"value":165}]}'], [], "cao hon 150 JPY?")
+    report = g.check_grounding("Chenh lech 15 JPY [1].", [], known, has_citation=True)
+    assert "15" in report.unverified and report.derived == ()
+
+
+def test_tool_arg_date_parts_are_known() -> None:
+    known = g.build_known(
+        [], [], "", tool_args=['{"date_from":"2026-11-24","date_to":"2026-11-25"}']
+    )
+    report = g.check_grounding(
+        "None on 11-24 [1]. Nothing for Nov 24 or 25.", [], known, has_citation=True
+    )
+    assert report.unverified == ()
+
+
+def test_anchor_difference_uses_evidence_values() -> None:
+    known = g.build_known([], ["coingecko bitcoin USD 59691"], "Was BTC above 60000 USD?")
+    ok = g.check_grounding(
+        "59,691 USD [1], about 309 USD below 60,000.", [], known, has_citation=True
+    )
+    assert ok.unverified == () and "309" in ok.derived
+    bad = g.check_grounding("59,691 USD [1], about 412 USD below.", [], known, has_citation=True)
+    assert "412" in bad.unverified
+
+
+def test_mean_and_sum_of_returned_rows_are_derived() -> None:
+    vals = [1.33, 1.33, 0.67, 1.0, 2.33, 0.33, 0.0, 0.33]
+    result = json.dumps({"observations": [{"value": v} for v in vals]})
+    known = g.build_known([result], [], "")
+    ok = g.check_grounding("Khoang 0,92 (0,915) [1]. Tong la 7,32.", [], known, has_citation=True)
+    assert ok.unverified == ()
+    bad = g.check_grounding("Khoang 0,95 [1].", [], known, has_citation=True)
+    assert "0,95" in bad.unverified
+
+
+def test_long_digit_identifier_is_not_a_claim() -> None:
+    known = g.build_known([], [], "")
+    report = g.check_grounding("ma 100261124205004625 [1]", [], known, has_citation=True)
+    assert report.unverified == ()
+
+
+def test_item_id_number_is_not_a_claim() -> None:
+    """'item ID 50627836' is an identifier; only the score 65 is a data claim (mirrors the _SKIP_KEYS id skip)."""
+    stated = [n.raw for n in g.extract_numbers("item ID 50627836, score 65")]
+    assert stated == ["65"]
+    known = g.build_known([json.dumps({"id": 50627836, "score": 65})], [], "")
+    report = g.check_grounding("item ID 50627836, score 65 [1]", [], known, has_citation=True)
+    assert report.unverified == ()
+
+
+def test_reciprocal_of_a_data_value_is_derived() -> None:
+    """A reciprocal rate ("1 GBP = 1,1951 EUR" from 0.83673) is derived from the data, not unverified."""
+    known = g.build_known(['{"rows":[{"value":0.83673}]}'], [], "")
+    report = g.check_grounding(
+        "1 euro = 0,83673 GBP [1]. 1 GBP = 1,1951 euro [1].", [], known, has_citation=True
+    )
+    assert report.unverified == ()
+    assert "1,1951" in report.derived
+
+
+def test_ellipsis_cut_identifier_is_not_a_claim() -> None:
+    """A digit run cut with an ellipsis is a quoted id prefix ('202611242025…'), not a data value."""
+    assert g.extract_numbers("ma so (202611242025\u2026) goi y 20:25") == []
+
+
+def test_ellipsis_skip_is_linear_on_long_digit_runs() -> None:
+    """The ellipsis-cut skip is anchored to a digit-run start, so a long run is not rescanned per position."""
+    import time
+
+    start = time.perf_counter()
+    g.extract_numbers("1" * 200_000 + "x")
+    assert time.perf_counter() - start < 5.0
