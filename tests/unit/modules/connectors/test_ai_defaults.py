@@ -29,9 +29,25 @@ def test_measurement_provider_defaults_to_neither() -> None:
     assert source_ai_defaults(provider_id) == SourceAiDefaults(False, False)
 
 
-def test_measurement_id_list_overrides_data_kind() -> None:
-    for provider_id in MEASUREMENT_PROVIDER_IDS:
-        assert source_ai_defaults(provider_id) == SourceAiDefaults(False, False)
+def test_event_kind_wins_over_measurement_id_list() -> None:
+    ids = [
+        s.id
+        for s in FREE_PROVIDER_SPECS
+        if s.data_kind == "event" and s.id in MEASUREMENT_PROVIDER_IDS
+    ]
+    assert ids
+    for provider_id in ids:
+        assert source_ai_defaults(provider_id) == SourceAiDefaults(True, False)
+
+
+def test_non_catalog_measurement_id_defaults_to_neither() -> None:
+    assert source_ai_defaults("open_meteo") == SourceAiDefaults(False, False)
+
+
+def test_no_measurement_kind_provider_gets_graph() -> None:
+    for spec in FREE_PROVIDER_SPECS:
+        if spec.data_kind == "measurement":
+            assert source_ai_defaults(spec.id) == SourceAiDefaults(False, False)
 
 
 def test_non_catalog_provider_defaults_to_both() -> None:

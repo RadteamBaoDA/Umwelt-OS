@@ -16,10 +16,10 @@ class SourceAiDefaults(NamedTuple):
 def source_ai_defaults(provider: str | None) -> SourceAiDefaults:
     """Return the RAG and graph defaults for a source built from ``provider``.
 
-    Rules, checked in order: a provider listed in ``MEASUREMENT_PROVIDER_IDS`` gets both off,
-    because its snapshots are numeric series and not prose; a provider outside the free catalog (or
-    ``None``) gets both on; ``data_kind == "measurement"`` gets both off; ``data_kind == "event"``
-    gets RAG only; every other catalog kind (news) gets both on.
+    Rules, checked in order: a provider outside the free catalog (or ``None``) gets both off when
+    listed in ``MEASUREMENT_PROVIDER_IDS`` (for example ``open_meteo``) and both on otherwise;
+    a catalog ``data_kind == "measurement"`` gets both off; ``"event"`` gets RAG only; every
+    other catalog kind (news) gets both on. The catalog ``data_kind`` wins over the id list.
 
     Pure function: no I/O, no database access, no side effects. Never raises for an unknown id.
 
@@ -29,12 +29,11 @@ def source_ai_defaults(provider: str | None) -> SourceAiDefaults:
     Returns:
         The ``SourceAiDefaults`` for the source.
     """
-    # The id list is checked before the catalog lookup: some measurement providers (for example
-    # open_meteo) are not in FREE_PROVIDER_SPECS but must still default to neither switch.
-    if provider in MEASUREMENT_PROVIDER_IDS:
-        return SourceAiDefaults(False, False)
     spec = get_provider_spec(provider)
     if spec is None:
+        # Non-catalog measurement ids (open_meteo) still default to neither switch.
+        if provider in MEASUREMENT_PROVIDER_IDS:
+            return SourceAiDefaults(False, False)
         return SourceAiDefaults(True, True)
     if spec.data_kind == "measurement":
         return SourceAiDefaults(False, False)
