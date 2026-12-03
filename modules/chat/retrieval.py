@@ -463,6 +463,7 @@ async def _collect_search_refs(
     Appends hits scoring at least ``MIN_RELATIVE_SEARCH_SCORE`` of the best hit, in rank order, records
     scores, and extends ``warnings``. ``TypeError`` is re-raised; any other error is logged and
     reported as a warning. The worker commits before ``build_context`` so no locks are held.
+    Search runs with ``rag_indexed_only=True`` so keyword hits skip RAG-off sources like the vector leg.
 
     Fail closed: when the scope is enforced (gadget or scheduled-task-thread turn) and empty, search is skipped, because the search
     contract treats an empty ``source_ids`` as "no filter" and would read the whole workspace.
@@ -483,6 +484,7 @@ async def _collect_search_refs(
             settings,
             search_req,
             release_during_embed=True,
+            rag_indexed_only=True,
             **scope_kw,
         )
         warnings.extend(search_res.warnings)

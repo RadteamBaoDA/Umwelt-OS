@@ -267,3 +267,4 @@ async def test_tool_handler_flag_follows_session_ownership(
         context["session"] = object()
     await builtins._handle_search_query({"query": "q"}, context)
     assert seen["release_during_embed"] is own_session
+    assert seen["rag_indexed_only"] is True

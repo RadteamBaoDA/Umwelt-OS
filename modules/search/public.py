@@ -452,29 +452,40 @@ async def _lexical_ids(
     *,
     workspace_id: UUID,
     grants: Select[Any] | None = None,
+    rag_indexed_only: bool = False,
 ) -> list[UUID]:
-    """Retrieve bounded candidates after active/current, privacy and generation SQL filters."""
+    """Retrieve bounded candidates after active/current, privacy and generation SQL filters.
+
+    ``rag_indexed_only`` (default False, statement unchanged) additionally restricts candidates to
+    sources eligible for RAG indexing: ``rag_index_enabled`` true and ``skip_embedding`` unset or
+    false. The same rule as ``eligible_chunks`` (search/indexing/_common.py) and ``_vector_ids``.
+    """
     # Stored generated column ``content_tsv`` (= to_tsvector('simple', content)) with a GIN index: identical
     # match and ts_rank_cd scores to the former inline expression, without re-parsing every candidate.
     vector = DocumentChunk.content_tsv
     query = func.websearch_to_tsquery(text("'simple'"), request.query)
-    statement = (
-        _filters(
-            _visible_rows(
-                DocumentChunk.id, destination=destination, workspace_id=workspace_id, grants=grants
+    statement = _filters(
+        _visible_rows(
+            DocumentChunk.id, destination=destination, workspace_id=workspace_id, grants=grants
+        ),
+        request,
+        destination,
+        source_generation_fences,
+        workspace_id=workspace_id,
+    ).where(vector.op("@@")(query))
+    if rag_indexed_only:
+        # Twin of the two RAG clauses in eligible_chunks (search/indexing/_common.py) and _vector_ids.
+        statement = statement.where(
+            Source.rag_index_enabled.is_(True),
+            or_(
+                Source.configuration["skip_embedding"].as_boolean().is_(None),
+                Source.configuration["skip_embedding"].as_boolean().is_(False),
             ),
-            request,
-            destination,
-            source_generation_fences,
-            workspace_id=workspace_id,
         )
-        .where(vector.op("@@")(query))
-        .order_by(
-            func.ts_rank_cd(vector, query).desc(),
-            DocumentChunk.id,
-        )
-        .limit(MAX_CANDIDATES)
-    )
+    statement = statement.order_by(
+        func.ts_rank_cd(vector, query).desc(),
+        DocumentChunk.id,
+    ).limit(MAX_CANDIDATES)
     return list((await session.scalars(statement)).all())
 
 
@@ -1023,6 +1034,16 @@ def _fuse_rankings(
     return ranked, ordered[offset : offset + limit + 1]
 
 
+def _check_fence_bounds(
+    destination: ToolDestination, source_generation_fences: dict[UUID, int] | None
+) -> None:
+    """Raise ``ValueError`` when fences exceed 100 entries or a remote destination has none."""
+    if source_generation_fences is not None and len(source_generation_fences) > 100:
+        raise ValueError("Search source fence exceeds its supported bound")
+    if destination != ToolDestination.LOCAL and not source_generation_fences:
+        raise ValueError("Remote search requires current source-generation fences")
+
+
 async def search(
     session: AsyncSession,
     redis: Redis,
@@ -1038,8 +1059,10 @@ async def search(
     ]
     | None = None,
     release_during_embed: bool = False,
+    rag_indexed_only: bool = False,
 ) -> SearchResponse:
     """Retrieve current evidence only within an admitted owner workspace and destination policy.
+    ``rag_indexed_only`` (chat/agent tools) limits keyword hits to RAG-eligible sources; Search leaves it False.
 
     Remote destinations exclude local-only sources in lexical/vector candidates and final
     hydration, bind cursors to that destination, and recheck exact chunk/version/source generation
@@ -1054,10 +1077,7 @@ async def search(
     The session must also use ``expire_on_commit=False``: ``generation`` and ``config`` are read after
     the commits, and an expired ORM object would lazy-load (``MissingGreenlet``) under asyncio.
     """
-    if source_generation_fences is not None and len(source_generation_fences) > 100:
-        raise ValueError("Search source fence exceeds its supported bound")
-    if destination != ToolDestination.LOCAL and not source_generation_fences:
-        raise ValueError("Remote search requires current source-generation fences")
+    _check_fence_bounds(destination, source_generation_fences)
     member = is_member_scope(scope)
     if member and (destination != ToolDestination.LOCAL or source_generation_fences is not None):
         raise ForbiddenError(detail="Workspace owner required")
@@ -1076,6 +1096,7 @@ async def search(
         source_generation_fences,
         workspace_id=scope.workspace_id,
         grants=grants,
+        rag_indexed_only=rag_indexed_only,
     )
     vector: list[UUID] = []
     effective_mode = "lexical"

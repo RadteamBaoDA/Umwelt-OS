@@ -562,6 +562,7 @@ async def test_build_context_releases_connection_during_embed() -> None:
             SCOPE,
         )
     assert search.call_args.kwargs["release_during_embed"] is True
+    assert search.call_args.kwargs["rag_indexed_only"] is True
 
 
 def _item_with_url(url: str) -> EvidenceItem:

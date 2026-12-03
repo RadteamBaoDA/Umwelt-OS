@@ -290,6 +290,7 @@ async def _handle_search_query(args: dict[str, Any], context: dict[str, Any]) ->
     returned chunk identities use those original generations without refreshing or replacing them.
     Agent callers may supply a trusted per-attempt callback to revalidate cancellation, owner
     authorization, embedding privacy, and this original source snapshot immediately before send.
+    Keyword and vector candidates both exclude sources whose RAG indexing is off.
     """
     from modules.search import public
     from modules.search.public import SearchFilters, SearchRequest
@@ -337,6 +338,7 @@ async def _handle_search_query(args: dict[str, Any], context: dict[str, Any]) ->
             scope=scope,
             multi_workspace_enabled=flag,
             release_during_embed=context.get("session") is None,
+            rag_indexed_only=True,
         )
     _record_output_fences(
         context,
