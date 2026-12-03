@@ -46,7 +46,17 @@ async def schedule_extraction_work(
     scope: Scope,
     multi_workspace_enabled: bool,
 ) -> EntityExtractionWork:
-    """Create or lock durable extraction work keyed by version and prompt identity."""
+    """Create or lock durable extraction work keyed by version and prompt identity.
+
+    Returns the locked work row for the identity, creating it when absent. Side effects:
+    when the existing row is ``blocked`` with ``error_code="graph_disabled"`` it is released
+    to ``pending`` (error cleared, ``next_attempt_at`` set to now); ``attempts``,
+    ``source_generation`` and the dependency fingerprint are never changed. Every other
+    state is returned as found. Callers must only reach this for a graph-enabled source, so a
+    release never sends model work for a graph-disabled source. Raises ``ValueError`` for
+    over-long versions, ``RuntimeError`` if the row cannot be read back, and
+    ``_admit``'s errors for an unadmitted scope.
+    """
     if len(extractor_version) > 64 or len(prompt_version) > 64:
         raise ValueError("Extraction versions are too long")
     await _admit(session, scope=scope, multi_workspace_enabled=multi_workspace_enabled)
@@ -73,6 +83,13 @@ async def schedule_extraction_work(
     )
     if work is None:
         raise RuntimeError("Extraction work could not be scheduled")
+    # ``graph_disabled`` records an owner switch, not a failure: the claim parked this row
+    # while the graph was off. Reaching here means the switch is on again, so resume it.
+    # Other blocks (policy, document, local-only) keep their own recheck rules.
+    if work.status == "blocked" and work.error_code == "graph_disabled":
+        work.status = "pending"
+        work.error_code = None
+        work.next_attempt_at = datetime.now(UTC)
     # A durable work identity captures source generation once. Duplicate ready
     # events and recovery cannot rebind it to a later source generation.
     return work

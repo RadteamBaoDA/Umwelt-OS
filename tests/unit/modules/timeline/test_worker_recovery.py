@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from modules.timeline import worker
+from modules.timeline import _extraction_work, worker
 
 WS = uuid4()
 SCOPE = SimpleNamespace(workspace_id=WS)
@@ -235,3 +235,64 @@ async def test_blocked_items_requeue_only_for_policy_codes_and_changed_fingerpri
         ref, source=_source(ref, graph_enabled=False), current=current, blocked=items, requeue=False
     )
     denied.defer.assert_awaited_once()
+
+
+def _timeline_work(ref: SimpleNamespace, **over: Any) -> SimpleNamespace:
+    """Timeline work row as parked by a graph-disabled claim; overridable per case."""
+    base: dict[str, Any] = {
+        "id": uuid4(),
+        "status": "blocked",
+        "error_code": "graph_disabled",
+        "next_attempt_at": datetime.max.replace(tzinfo=UTC),
+        "source_generation": ref.source_generation,
+        "attempt": 2,
+        "dependency_fingerprint": None,
+        "lease_owner": None,
+        "lease_expires_at": None,
+    }
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+async def _schedule_timeline(work: SimpleNamespace, ref: SimpleNamespace) -> Any:
+    """Run the real timeline ``schedule_extraction_work`` for a non-GitHub source."""
+    session = MagicMock()
+    session.flush = AsyncMock()
+    # First scalar is the insert ... returning(id); second is the row reload for the release.
+    session.scalar = AsyncMock(side_effect=[work.id, work])
+    scope = SimpleNamespace(workspace_id=WS)
+    with patch("modules.sources.public.get_connector_source", AsyncMock(return_value=None)):
+        return await _extraction_work.schedule_extraction_work(
+            session, ref, "events-v1", "events-prompt-v1", scope=scope, multi_workspace_enabled=True
+        )
+
+
+@pytest.mark.asyncio
+async def test_schedule_releases_graph_disabled_timeline_work() -> None:
+    ref = _ref()
+    work = _timeline_work(ref)
+    row_id, generation, attempts = work.id, work.source_generation, work.attempt
+
+    result = await _schedule_timeline(work, ref)
+
+    assert result == row_id
+    assert work.status == "pending"
+    assert work.error_code is None
+    assert work.next_attempt_at <= datetime.now(UTC)
+    assert work.source_generation == generation
+    assert work.attempt == attempts
+    assert work.dependency_fingerprint is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["local_only_source", "document_unavailable", "ai_policy_denied"])
+async def test_schedule_keeps_other_blocked_timeline_work(code: str) -> None:
+    ref = _ref()
+    parked_until = datetime.max.replace(tzinfo=UTC)
+    work = _timeline_work(ref, error_code=code, next_attempt_at=parked_until)
+
+    await _schedule_timeline(work, ref)
+
+    assert work.status == "blocked"
+    assert work.error_code == code
+    assert work.next_attempt_at == parked_until

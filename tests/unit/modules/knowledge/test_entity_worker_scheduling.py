@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 
+from modules.knowledge.entities import _extraction
 from modules.knowledge.entities import worker as w
 from tests.unit.modules.knowledge._entity_worker_patch import patch_entity_worker
 
@@ -404,3 +405,61 @@ async def test_recovery_ignores_non_dependency_blocks(monkeypatch: pytest.Monkey
     assert await w.recover_entity_extraction_work(s.ctx) == 0
     w.entities.requeue_blocked_extraction_work.assert_not_awaited()
     w.entities.defer_blocked_extraction_recheck.assert_not_awaited()
+
+
+def _entity_work(**over: Any) -> SimpleNamespace:
+    """Extraction work row as parked by a blocked claim; overridable per case."""
+    base: dict[str, Any] = {
+        "id": uuid4(),
+        "status": "blocked",
+        "error_code": "graph_disabled",
+        "next_attempt_at": datetime.max.replace(tzinfo=UTC),
+        "source_generation": 1,
+        "attempt": 2,
+        "dependency_fingerprint": None,
+    }
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+async def _schedule_entity(work: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Run the real ``schedule_extraction_work`` against a session that returns ``work``."""
+    monkeypatch.setattr(_extraction, "_admit", AsyncMock())
+    session = MagicMock()
+    session.execute = AsyncMock()
+    session.scalar = AsyncMock(return_value=work)
+    scope = SimpleNamespace(workspace_id=WS)
+    return await _extraction.schedule_extraction_work(
+        session, VER, 1, "ext-v1", "prompt-v1", scope=scope, multi_workspace_enabled=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_schedule_releases_graph_disabled_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    work = _entity_work()
+    row_id, generation, attempts = work.id, work.source_generation, work.attempt
+
+    result = await _schedule_entity(work, monkeypatch)
+
+    assert result is work and result.id == row_id
+    assert work.status == "pending"
+    assert work.error_code is None
+    assert work.next_attempt_at <= datetime.now(UTC)
+    assert work.source_generation == generation
+    assert work.attempt == attempts
+    assert work.dependency_fingerprint is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["local_only_source", "document_unavailable", "ai_policy_denied"])
+async def test_schedule_keeps_other_blocked_work(
+    code: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parked_until = datetime.max.replace(tzinfo=UTC)
+    work = _entity_work(error_code=code, next_attempt_at=parked_until)
+
+    await _schedule_entity(work, monkeypatch)
+
+    assert work.status == "blocked"
+    assert work.error_code == code
+    assert work.next_attempt_at == parked_until

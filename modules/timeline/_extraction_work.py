@@ -24,7 +24,15 @@ async def schedule_extraction_work(
     scope: Scope,
     multi_workspace_enabled: bool,
 ) -> UUID:
-    """Idempotently create timeline extraction work and flush without committing the caller transaction."""
+    """Idempotently create timeline extraction work and flush without committing the caller transaction.
+
+    Side effects: when the existing row is ``blocked`` with ``error_code="graph_disabled"`` it is
+    released to ``pending`` (error cleared, ``next_attempt_at`` set to now); ``attempts``,
+    ``source_generation`` and the dependency fingerprint are untouched. GitHub-provider sources
+    are then terminal-blocked as ``deterministic_provider``. Callers must only reach this for a
+    graph-enabled source, so no model work is sent for a graph-disabled one. Raises
+    ``RuntimeError`` if the identity row cannot be read back.
+    """
     from sqlalchemy.dialects.postgresql import insert
 
     from modules.timeline.models import TimelineExtractionWork
@@ -58,6 +66,20 @@ async def schedule_extraction_work(
     if work_id is None:
         raise RuntimeError("invariant violated: work_id must not be None")
     await session.flush()
+    # ``graph_disabled`` records an owner switch, not a failure: the claim parked this row while
+    # the graph was off. Reaching here means the switch is on again, so resume it. Other blocks
+    # keep their own recheck rules.
+    parked = await session.scalar(
+        select(TimelineExtractionWork)
+        .where(
+            TimelineExtractionWork.workspace_id == scope.workspace_id,
+            TimelineExtractionWork.id == work_id,
+        )
+        .with_for_update()
+    )
+    if parked is not None and parked.status == "blocked" and parked.error_code == "graph_disabled":
+        parked.status, parked.error_code = "pending", None
+        parked.next_attempt_at = datetime.now(UTC)
     # GitHub events are produced deterministically by the connector mapper and are canonical;
     # model extraction would only add duplicates. Terminal-block the work (an error code the
     # recheck/requeue paths ignore) so every scheduler, including recovery, skips it.
