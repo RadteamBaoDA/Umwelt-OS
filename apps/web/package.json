@@ -20,7 +20,7 @@
     "test:e2e": "playwright test --config ../../playwright.config.ts"
   },
   "dependencies": {
-    "@deck.gl/core": "9.4.0",
+    "@deck.gl/core": "9.4.2",
     "@deck.gl/layers": "9.4.1",
     "@deck.gl/mapbox": "9.4.0",
     "@hookform/resolvers": "^5.2.2",
